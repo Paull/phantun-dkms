@@ -278,9 +278,8 @@ def test_hot_reload_tears_down_removed_peer_and_port_with_rst(phantun_module, vm
                     "target_port": dst_port,
                     "payloads": ["post-removal-raw-udp"],
                 },
-                check=False,
             )
-            assert res.returncode != 0
+            assert_completed(res, "post-removal raw UDP send")
             assert out_probe_a.packets(vm, probe_comment("udp", NS_ADDR_A, src_port, NS_ADDR_B, dst_port)) > 0
             assert out_probe_a.packets(vm, probe_comment("tcp", NS_ADDR_A, src_port, NS_ADDR_B, dst_port)) == 0
         finally:
@@ -393,12 +392,15 @@ def test_hot_reload_concurrent_writes_serialized(phantun_module, dmesg, vm):
     assert_completed(res, "hot_reload_stress")
     data = parse_guest_json(res.stdout, "hot_reload_stress stdout")
 
+    expected_valid_ports = set(valid_ports) | {"4444,5555"}
+    expected_valid_peers = set(valid_peers) | {"10.200.0.2:3333"}
+
     assert data["unexpected_errors"] == []
     assert data["succeeded"] > 0
     assert data["failed_einval"] > 0
     assert data["config_generation"] == data["succeeded"]
-    assert data["local_ports"] in set(valid_ports + mixed_ports)
-    assert data["remote_peers"] in set(valid_peers + mixed_peers)
+    assert data["local_ports"] in expected_valid_ports
+    assert data["remote_peers"] in expected_valid_peers
 
     # Verify no kernel oops, BUG, or WARNING appeared during concurrent updates.
     kernel_log = "\n".join(dmesg.get_new_lines())
