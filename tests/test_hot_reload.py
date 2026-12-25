@@ -144,7 +144,7 @@ def test_hot_reload_ipv6_remote_peers(phantun_module, vm):
         assert _read_param(vm, "managed_remote_peers") == f"{peer_v6_a},{peer_v6_b}\n"
         assert read_module_stat(vm, "config_generation") == 1
 
-        _assert_write_ok(vm, "managed_local_ports", "")
+        _assert_write_ok(vm, "managed_local_ports", "\n")
         assert _read_param(vm, "managed_local_ports") == "\n"
         assert read_module_stat(vm, "config_generation") == 2
 
@@ -265,7 +265,12 @@ def test_hot_reload_tears_down_removed_peer_and_port_with_rst(phantun_module, vm
         assert rst_probe_b.packets(vm, "hot_reload_rst_b") >= 1
 
         # Subsequent traffic on the removed tuple must no longer be hijacked (raw UDP escapes).
-        out_probe_a = make_netns_output_probe(vm, NS_A, [(NS_ADDR_A, src_port, NS_ADDR_B, dst_port)])
+        out_probe_a = make_netns_output_probe(
+            vm,
+            NS_A,
+            [(NS_ADDR_A, src_port, NS_ADDR_B, dst_port)],
+            udp_action="accept",
+        )
         try:
             res = run_netns_scenario(
                 vm,
@@ -280,6 +285,97 @@ def test_hot_reload_tears_down_removed_peer_and_port_with_rst(phantun_module, vm
                 },
             )
             assert_completed(res, "post-removal raw UDP send")
+            assert out_probe_a.packets(vm, probe_comment("udp", NS_ADDR_A, src_port, NS_ADDR_B, dst_port)) > 0
+            assert out_probe_a.packets(vm, probe_comment("tcp", NS_ADDR_A, src_port, NS_ADDR_B, dst_port)) == 0
+        finally:
+            out_probe_a.cleanup(vm)
+    finally:
+        rst_probe_a.cleanup(vm)
+        rst_probe_b.cleanup(vm)
+        cleanup_netns_topology(vm)
+
+
+def test_hot_reload_tears_down_removed_local_port_with_rst(phantun_module, vm):
+    src_port = PORTS_A[0]
+    dst_port = PORTS_B[0]
+    kept_port = PORTS_A[1]
+
+    phantun_module.load(
+        managed_netns="all",
+        managed_local_ports=f"{src_port},{dst_port},{kept_port}",
+    )
+    ensure_netns_topology(vm)
+    require_nft_or_skip(vm)
+
+    rst_probe_a = make_netns_output_flag_probe(
+        vm,
+        NS_A,
+        [
+            {
+                "src_addr": NS_ADDR_A,
+                "dst_addr": NS_ADDR_B,
+                "src_port": src_port,
+                "dst_port": dst_port,
+                "flags_expr": "rst",
+                "comment": "hot_reload_local_port_rst_a",
+            }
+        ],
+    )
+    rst_probe_b = make_netns_output_flag_probe(
+        vm,
+        NS_B,
+        [
+            {
+                "src_addr": NS_ADDR_B,
+                "dst_addr": NS_ADDR_A,
+                "src_port": dst_port,
+                "dst_port": src_port,
+                "flags_expr": "rst",
+                "comment": "hot_reload_local_port_rst_b",
+            }
+        ],
+    )
+
+    try:
+        assert _read_param(vm, "managed_remote_peers") == "\n"
+        run_ping_pong(vm, NS_ADDR_A, NS_ADDR_B, src_port, dst_port)
+        wait_for_flows_current(vm, 2, timeout=10, reason="establish flow before local port removal")
+        stats_before = read_module_stats(vm)
+        assert rst_probe_a.packets(vm, "hot_reload_local_port_rst_a") == 0
+        assert rst_probe_b.packets(vm, "hot_reload_local_port_rst_b") == 0
+
+        # Remove the active session ports while keeping an unrelated local port.
+        _assert_write_ok(vm, "managed_local_ports", f"{kept_port}")
+
+        # Sysfs write is synchronous: RSTs are already sent and flows_current is 0 on return.
+        stats_after = read_module_stats(vm)
+        assert stats_after["flows_current"] == 0
+        assert stats_after["rst_sent"] >= stats_before["rst_sent"] + 2
+        assert stats_after["config_generation"] == 1
+        assert rst_probe_a.packets(vm, "hot_reload_local_port_rst_a") >= 1
+        assert rst_probe_b.packets(vm, "hot_reload_local_port_rst_b") >= 1
+
+        # Subsequent traffic on the removed tuple must no longer be hijacked (raw UDP escapes).
+        out_probe_a = make_netns_output_probe(
+            vm,
+            NS_A,
+            [(NS_ADDR_A, src_port, NS_ADDR_B, dst_port)],
+            udp_action="accept",
+        )
+        try:
+            res = run_netns_scenario(
+                vm,
+                NS_A,
+                "send_many",
+                {
+                    "bind_addr": NS_ADDR_A,
+                    "bind_port": src_port,
+                    "target_addr": NS_ADDR_B,
+                    "target_port": dst_port,
+                    "payloads": ["post-local-port-removal-raw-udp"],
+                },
+            )
+            assert_completed(res, "post-local-port-removal raw UDP send")
             assert out_probe_a.packets(vm, probe_comment("udp", NS_ADDR_A, src_port, NS_ADDR_B, dst_port)) > 0
             assert out_probe_a.packets(vm, probe_comment("tcp", NS_ADDR_A, src_port, NS_ADDR_B, dst_port)) == 0
         finally:
@@ -347,9 +443,9 @@ def test_hot_reload_rejects_invalid_inputs_atomically(phantun_module, vm):
         assert stats_mid["rst_sent"] == stats_before["rst_sent"]
 
         # Clear one dimension, then verify clearing the last non-empty dimension is rejected.
-        _assert_write_ok(vm, "managed_remote_peers", "")
+        _assert_write_ok(vm, "managed_remote_peers", "\n")
         assert read_module_stat(vm, "config_generation") == 1
-        _assert_write_einval(vm, "managed_local_ports", "")
+        _assert_write_einval(vm, "managed_local_ports", "\n")
         _assert_write_einval(vm, "managed_local_ports", "   \n")
         assert _read_param(vm, "managed_local_ports") == initial_ports + "\n"
         assert read_module_stat(vm, "config_generation") == 1
