@@ -6,6 +6,7 @@
 
 #include "phantun_packet.h"
 #include <linux/kernel.h>
+#include <linux/rcupdate.h>
 #include <linux/types.h>
 
 #define PHANTUN_MODULE_NAME "phantun"
@@ -46,15 +47,22 @@ struct pht_managed_peer {
     __be16 port;
 };
 
+/* Immutable once published via RCU; readers dereference a single snapshot so
+ * local-port and remote-peer checks never tear across generations.
+ */
+struct phantun_selector_snapshot {
+    u16 local_ports[PHANTUN_MAX_MANAGED_PORTS];
+    unsigned int local_ports_count;
+    struct pht_managed_peer remote_peers[PHANTUN_MAX_MANAGED_PEERS];
+    unsigned int remote_peers_count;
+};
+
 struct phantun_config {
     enum pht_managed_netns managed_netns;
     unsigned int enabled_families;
-    u16 managed_local_ports[PHANTUN_MAX_MANAGED_PORTS];
-    unsigned int managed_local_ports_count;
+    struct phantun_selector_snapshot __rcu *selectors;
     u16 reserved_local_ports[PHANTUN_MAX_MANAGED_PORTS];
     unsigned int reserved_local_ports_count;
-    struct pht_managed_peer managed_remote_peers[PHANTUN_MAX_MANAGED_PEERS];
-    unsigned int managed_remote_peers_count;
     const char *handshake_request;
     const char *handshake_response;
     unsigned int handshake_request_len;
@@ -71,16 +79,26 @@ struct phantun_config {
     unsigned int effective_replacement_protect_ms;
 };
 
-/* Constructed before namespace attachment; immutable until all users detach. */
+/* Non-selector fields are constructed before namespace attachment and stay
+ * immutable until all users detach; @selectors is atomically swapped via RCU.
+ */
 extern struct phantun_config phantun_cfg;
 int phantun_config_init(void);
 void phantun_config_exit(void);
+void phantun_config_enable_runtime(void);
+void phantun_config_disable_runtime(void);
+u64 phantun_config_generation(void);
+bool phantun_selector_snapshot_allows(const struct phantun_selector_snapshot *snap,
+                                      __be16 local_port, const struct pht_addr *remote_addr,
+                                      __be16 remote_port);
 
 struct pht_flow_table;
 struct nf_hook_state;
 
 int phantun_netns_init(void);
 void phantun_netns_exit(void);
+unsigned int
+phantun_netns_invalidate_mismatched_selectors(const struct phantun_selector_snapshot *snap);
 struct pht_flow_table *phantun_net_hook_flows(const struct net *net);
 
 unsigned int phantun_local_out(void *priv, struct sk_buff *skb, const struct nf_hook_state *state);

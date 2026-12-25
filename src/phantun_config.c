@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // Copyright (C) 2026 Bin Jin. All Rights Reserved.
+#include <linux/atomic.h>
 #include <linux/inet.h>
 #include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
+#include <linux/mutex.h>
+#include <linux/rcupdate.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/sysfs.h>
 
 #include "phantun_compat.h"
 #if PHANTUN_HAVE_BASE64_DECODE
@@ -18,10 +22,18 @@
 
 #include "phantun.h"
 
-static unsigned int managed_local_ports[PHANTUN_MAX_MANAGED_PORTS];
-static int managed_local_ports_count;
-static char *managed_remote_peers[PHANTUN_MAX_MANAGED_PEERS];
-static int managed_remote_peers_count;
+enum phantun_config_phase {
+    PHT_CFG_PHASE_LOADING = 0,
+    PHT_CFG_PHASE_INITIALIZING,
+    PHT_CFG_PHASE_RUNTIME,
+    PHT_CFG_PHASE_UNLOADING,
+};
+
+static DEFINE_MUTEX(phantun_config_mutex);
+static enum phantun_config_phase phantun_config_phase = PHT_CFG_PHASE_LOADING;
+static atomic64_t phantun_config_gen = ATOMIC64_INIT(0);
+static char *managed_local_ports_raw;
+static char *managed_remote_peers_raw;
 static char *reserved_local_ports;
 static char *ip_families = "both";
 static char *managed_netns = "init";
@@ -36,14 +48,35 @@ static unsigned int reopen_guard_bytes = PHANTUN_DEFAULT_REOPEN_GUARD_BYTES;
 static unsigned int half_open_limit = PHANTUN_DEFAULT_HALF_OPEN_LIMIT;
 static unsigned int replacement_quarantine_ms = PHANTUN_DEFAULT_REPLACEMENT_QUARANTINE_MS;
 static unsigned int replacement_protect_ms = PHANTUN_DEFAULT_REPLACEMENT_PROTECT_MS;
-module_param_array_named(managed_local_ports, managed_local_ports, uint, &managed_local_ports_count,
-                         0444);
-MODULE_PARM_DESC(managed_local_ports, "Comma-separated local UDP/TCP ports managed by phantun");
-module_param_array_named(managed_remote_peers, managed_remote_peers, charp,
-                         &managed_remote_peers_count, 0444);
+
+static int phantun_param_set_managed_local_ports(const char *val, const struct kernel_param *kp);
+static int phantun_param_get_managed_local_ports(char *buffer, const struct kernel_param *kp);
+static void phantun_param_free_managed_local_ports(void *arg);
+static int phantun_param_set_managed_remote_peers(const char *val, const struct kernel_param *kp);
+static int phantun_param_get_managed_remote_peers(char *buffer, const struct kernel_param *kp);
+static void phantun_param_free_managed_remote_peers(void *arg);
+
+static const struct kernel_param_ops phantun_managed_local_ports_ops = {
+    .set = phantun_param_set_managed_local_ports,
+    .get = phantun_param_get_managed_local_ports,
+    .free = phantun_param_free_managed_local_ports,
+};
+
+static const struct kernel_param_ops phantun_managed_remote_peers_ops = {
+    .set = phantun_param_set_managed_remote_peers,
+    .get = phantun_param_get_managed_remote_peers,
+    .free = phantun_param_free_managed_remote_peers,
+};
+
+module_param_cb(managed_local_ports, &phantun_managed_local_ports_ops, NULL, 0644);
+MODULE_PARM_DESC(managed_local_ports,
+                 "Comma-separated local UDP/TCP ports managed by phantun (supports runtime atomic "
+                 "hot-reload via sysfs)");
+module_param_cb(managed_remote_peers, &phantun_managed_remote_peers_ops, NULL, 0644);
 MODULE_PARM_DESC(
     managed_remote_peers,
-    "Comma-separated remote IPv4:port or bracketed [IPv6]:port peers managed by phantun");
+    "Comma-separated remote IPv4:port or bracketed [IPv6]:port peers managed by phantun (supports "
+    "runtime atomic hot-reload via sysfs)");
 module_param(reserved_local_ports, charp, 0444);
 MODULE_PARM_DESC(reserved_local_ports,
                  "Optional local-only TCP reservation set: empty or 'off' disables, "
@@ -140,11 +173,355 @@ static int phantun_parse_managed_remote_peer(const char *peer,
     return 0;
 }
 
-static bool phantun_managed_local_port_configured(u16 port) {
+bool phantun_selector_snapshot_allows(const struct phantun_selector_snapshot *snap,
+                                      __be16 local_port, const struct pht_addr *remote_addr,
+                                      __be16 remote_port) {
     unsigned int i;
 
-    for (i = 0; i < managed_local_ports_count; i++) {
-        if ((u16)managed_local_ports[i] == port)
+    if (!snap)
+        return false;
+
+    if (snap->local_ports_count) {
+        u16 port_host = ntohs(local_port);
+        bool matched = false;
+
+        for (i = 0; i < snap->local_ports_count; i++) {
+            if (snap->local_ports[i] == port_host) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched)
+            return false;
+    }
+
+    if (snap->remote_peers_count) {
+        bool matched = false;
+
+        if (!remote_addr)
+            return false;
+
+        for (i = 0; i < snap->remote_peers_count; i++) {
+            if (pht_addr_equal(&snap->remote_peers[i].addr, remote_addr) &&
+                snap->remote_peers[i].port == remote_port) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched)
+            return false;
+    }
+
+    return true;
+}
+
+static int phantun_parse_managed_local_ports_str(const char *raw_str, u16 *ports,
+                                                 unsigned int *count) {
+    char *copy;
+    char *cursor;
+    char *token;
+    unsigned int index = 0;
+
+    *count = 0;
+    if (!raw_str)
+        return 0;
+
+    copy = kstrdup(raw_str, GFP_KERNEL);
+    if (!copy)
+        return -ENOMEM;
+
+    cursor = strim(copy);
+    if (!*cursor) {
+        kfree(copy);
+        return 0;
+    }
+
+    while ((token = strsep(&cursor, ",")) != NULL) {
+        unsigned int port;
+        int ret;
+
+        token = strim(token);
+        if (!*token) {
+            pht_pr_err("managed_local_ports[%u] must be a decimal port between 1 and 65535\n",
+                       index);
+            kfree(copy);
+            return -EINVAL;
+        }
+
+        if (index >= PHANTUN_MAX_MANAGED_PORTS) {
+            pht_pr_err("managed_local_ports supports at most %u comma-separated entries\n",
+                       PHANTUN_MAX_MANAGED_PORTS);
+            kfree(copy);
+            return -EINVAL;
+        }
+
+        ret = kstrtouint(token, 10, &port);
+        if (ret || !port || port > U16_MAX) {
+            pht_pr_err("managed_local_ports[%u] must be between 1 and 65535\n", index);
+            kfree(copy);
+            return -EINVAL;
+        }
+
+        ports[index++] = (u16)port;
+    }
+
+    *count = index;
+    kfree(copy);
+    return 0;
+}
+
+static int phantun_parse_managed_remote_peers_str(const char *raw_str,
+                                                  unsigned int enabled_families,
+                                                  struct pht_managed_peer *peers,
+                                                  unsigned int *count) {
+    char *copy;
+    char *cursor;
+    char *token;
+    unsigned int index = 0;
+
+    *count = 0;
+    if (!raw_str)
+        return 0;
+
+    copy = kstrdup(raw_str, GFP_KERNEL);
+    if (!copy)
+        return -ENOMEM;
+
+    cursor = strim(copy);
+    if (!*cursor) {
+        kfree(copy);
+        return 0;
+    }
+
+    while ((token = strsep(&cursor, ",")) != NULL) {
+        struct pht_managed_peer *parsed_peer;
+        int ret;
+
+        token = strim(token);
+        if (!*token) {
+            pht_pr_err("managed_remote_peers[%u] must be valid x.y.z.w:p or [IPv6]:p\n", index);
+            kfree(copy);
+            return -EINVAL;
+        }
+
+        if (index >= PHANTUN_MAX_MANAGED_PEERS) {
+            pht_pr_err("managed_remote_peers supports at most %u comma-separated entries\n",
+                       PHANTUN_MAX_MANAGED_PEERS);
+            kfree(copy);
+            return -EINVAL;
+        }
+
+        parsed_peer = &peers[index];
+        ret = phantun_parse_managed_remote_peer(token, parsed_peer);
+        if (ret) {
+            pht_pr_err("managed_remote_peers[%u] must be valid x.y.z.w:p or [IPv6]:p\n", index);
+            kfree(copy);
+            return ret;
+        }
+        if (parsed_peer->addr.family == AF_INET && !(enabled_families & PHT_FAMILY_IPV4)) {
+            pht_pr_err("managed_remote_peers[%u] is IPv4 but ip_families disables IPv4\n", index);
+            kfree(copy);
+            return -EINVAL;
+        }
+        if (parsed_peer->addr.family == AF_INET6 && !(enabled_families & PHT_FAMILY_IPV6)) {
+            pht_pr_err("managed_remote_peers[%u] is IPv6 but ip_families disables IPv6\n", index);
+            kfree(copy);
+            return -EINVAL;
+        }
+
+        index++;
+    }
+
+    *count = index;
+    kfree(copy);
+    return 0;
+}
+
+static int phantun_store_loading_raw_param(const char *val, char **dst) {
+    char *copy;
+
+    copy = kstrdup(val, GFP_KERNEL);
+    if (!copy)
+        return -ENOMEM;
+
+    kfree(*dst);
+    *dst = copy;
+    return 0;
+}
+
+static int phantun_apply_selector_update_locked(const char *val, bool update_local_ports) {
+    struct phantun_selector_snapshot *old_snap;
+    struct phantun_selector_snapshot *new_snap;
+    unsigned int invalidated;
+    u64 gen;
+    int ret;
+
+    lockdep_assert_held(&phantun_config_mutex);
+
+    old_snap = rcu_dereference_protected(phantun_cfg.selectors,
+                                         lockdep_is_held(&phantun_config_mutex));
+    if (!old_snap)
+        return -ENODEV;
+
+    new_snap = kzalloc(sizeof(*new_snap), GFP_KERNEL);
+    if (!new_snap)
+        return -ENOMEM;
+
+    if (update_local_ports) {
+        ret = phantun_parse_managed_local_ports_str(val, new_snap->local_ports,
+                                                    &new_snap->local_ports_count);
+        if (ret) {
+            kfree(new_snap);
+            return ret;
+        }
+        memcpy(new_snap->remote_peers, old_snap->remote_peers,
+               old_snap->remote_peers_count * sizeof(new_snap->remote_peers[0]));
+        new_snap->remote_peers_count = old_snap->remote_peers_count;
+    } else {
+        memcpy(new_snap->local_ports, old_snap->local_ports,
+               old_snap->local_ports_count * sizeof(new_snap->local_ports[0]));
+        new_snap->local_ports_count = old_snap->local_ports_count;
+        ret = phantun_parse_managed_remote_peers_str(val, phantun_cfg.enabled_families,
+                                                     new_snap->remote_peers,
+                                                     &new_snap->remote_peers_count);
+        if (ret) {
+            kfree(new_snap);
+            return ret;
+        }
+    }
+
+    if (!new_snap->local_ports_count && !new_snap->remote_peers_count) {
+        pht_pr_err("at least one selector entry is required\n");
+        kfree(new_snap);
+        return -EINVAL;
+    }
+
+    /* Publish before waiting for hooks so every data-plane reader observes the
+     * new snapshot before mismatched flows are torn down.
+     */
+    rcu_assign_pointer(phantun_cfg.selectors, new_snap);
+    synchronize_rcu();
+    invalidated = phantun_netns_invalidate_mismatched_selectors(new_snap);
+    kfree(old_snap);
+    gen = (u64)atomic64_inc_return(&phantun_config_gen);
+
+    pht_pr_info("updated %s (generation=%llu, local_ports=%u, remote_peers=%u, "
+                "invalidated_flows=%u)\n",
+                update_local_ports ? "managed_local_ports" : "managed_remote_peers",
+                (unsigned long long)gen, new_snap->local_ports_count,
+                new_snap->remote_peers_count, invalidated);
+    return 0;
+}
+
+static int phantun_param_set_selector(const char *val, bool update_local_ports) {
+    int ret;
+
+    if (!val)
+        return -EINVAL;
+
+    mutex_lock(&phantun_config_mutex);
+    switch (phantun_config_phase) {
+    case PHT_CFG_PHASE_LOADING:
+        ret = phantun_store_loading_raw_param(
+            val, update_local_ports ? &managed_local_ports_raw : &managed_remote_peers_raw);
+        break;
+    case PHT_CFG_PHASE_RUNTIME:
+        ret = phantun_apply_selector_update_locked(val, update_local_ports);
+        break;
+    case PHT_CFG_PHASE_INITIALIZING:
+    case PHT_CFG_PHASE_UNLOADING:
+    default:
+        ret = -ENODEV;
+        break;
+    }
+    mutex_unlock(&phantun_config_mutex);
+    return ret;
+}
+
+static int phantun_param_set_managed_local_ports(const char *val, const struct kernel_param *kp) {
+    return phantun_param_set_selector(val, true);
+}
+
+static int phantun_param_set_managed_remote_peers(const char *val, const struct kernel_param *kp) {
+    return phantun_param_set_selector(val, false);
+}
+
+static int phantun_param_get_managed_local_ports(char *buffer, const struct kernel_param *kp) {
+    const struct phantun_selector_snapshot *snap;
+    unsigned int i;
+    int len = 0;
+
+    rcu_read_lock();
+    snap = rcu_dereference(phantun_cfg.selectors);
+    if (snap) {
+        for (i = 0; i < snap->local_ports_count; i++)
+            len += sysfs_emit_at(buffer, len, "%s%u", i ? "," : "", snap->local_ports[i]);
+    }
+    rcu_read_unlock();
+
+    len += sysfs_emit_at(buffer, len, "\n");
+    return len;
+}
+
+static int phantun_param_get_managed_remote_peers(char *buffer, const struct kernel_param *kp) {
+    const struct phantun_selector_snapshot *snap;
+    unsigned int i;
+    int len = 0;
+
+    rcu_read_lock();
+    snap = rcu_dereference(phantun_cfg.selectors);
+    if (snap) {
+        for (i = 0; i < snap->remote_peers_count; i++) {
+            const struct pht_managed_peer *peer = &snap->remote_peers[i];
+
+            if (peer->addr.family == AF_INET)
+                len += sysfs_emit_at(buffer, len, "%s%pI4:%u", i ? "," : "", &peer->addr.v4,
+                                     ntohs(peer->port));
+            else
+                len += sysfs_emit_at(buffer, len, "%s[%pI6c]:%u", i ? "," : "", &peer->addr.v6,
+                                     ntohs(peer->port));
+        }
+    }
+    rcu_read_unlock();
+
+    len += sysfs_emit_at(buffer, len, "\n");
+    return len;
+}
+
+static void phantun_param_free_managed_local_ports(void *arg) {
+    mutex_lock(&phantun_config_mutex);
+    kfree(managed_local_ports_raw);
+    managed_local_ports_raw = NULL;
+    mutex_unlock(&phantun_config_mutex);
+}
+
+static void phantun_param_free_managed_remote_peers(void *arg) {
+    mutex_lock(&phantun_config_mutex);
+    kfree(managed_remote_peers_raw);
+    managed_remote_peers_raw = NULL;
+    mutex_unlock(&phantun_config_mutex);
+}
+
+void phantun_config_enable_runtime(void) {
+    mutex_lock(&phantun_config_mutex);
+    phantun_config_phase = PHT_CFG_PHASE_RUNTIME;
+    mutex_unlock(&phantun_config_mutex);
+}
+
+void phantun_config_disable_runtime(void) {
+    mutex_lock(&phantun_config_mutex);
+    phantun_config_phase = PHT_CFG_PHASE_UNLOADING;
+    mutex_unlock(&phantun_config_mutex);
+}
+
+u64 phantun_config_generation(void) { return (u64)atomic64_read(&phantun_config_gen); }
+
+static bool phantun_managed_local_port_configured(const struct phantun_selector_snapshot *snap,
+                                                  u16 port) {
+    unsigned int i;
+
+    for (i = 0; i < snap->local_ports_count; i++) {
+        if (snap->local_ports[i] == port)
             return true;
     }
 
@@ -221,7 +598,8 @@ static int phantun_parse_reserved_local_ports_param(const char *raw_str, u16 *po
     return 0;
 }
 
-static int phantun_snapshot_reserved_local_ports(struct phantun_config *cfg) {
+static int phantun_snapshot_reserved_local_ports(struct phantun_config *cfg,
+                                                 const struct phantun_selector_snapshot *snap) {
     u16 requested_ports[PHANTUN_MAX_MANAGED_PORTS];
     unsigned int requested_count;
     bool all_requested;
@@ -236,7 +614,7 @@ static int phantun_snapshot_reserved_local_ports(struct phantun_config *cfg) {
     if (!reserved_local_ports || !*reserved_local_ports || strcmp(reserved_local_ports, "off") == 0)
         return 0;
 
-    if (!managed_local_ports_count || managed_remote_peers_count) {
+    if (!snap->local_ports_count || snap->remote_peers_count) {
         pht_pr_info("reserved_local_ports=%s ignored because it only applies when "
                     "managed_local_ports is set and managed_remote_peers is empty\n",
                     reserved_local_ports);
@@ -244,16 +622,16 @@ static int phantun_snapshot_reserved_local_ports(struct phantun_config *cfg) {
     }
 
     if (all_requested) {
-        for (i = 0; i < managed_local_ports_count; i++)
+        for (i = 0; i < snap->local_ports_count; i++)
             phantun_append_unique_port(cfg->reserved_local_ports, &cfg->reserved_local_ports_count,
-                                       (u16)managed_local_ports[i]);
+                                       snap->local_ports[i]);
         return 0;
     }
 
     for (i = 0; i < requested_count; i++) {
         u16 port = requested_ports[i];
 
-        if (!phantun_managed_local_port_configured(port)) {
+        if (!phantun_managed_local_port_configured(snap, port)) {
             pht_pr_info("reserved_local_ports[%u]=%u ignored because it is not present in "
                         "managed_local_ports\n",
                         i, port);
@@ -355,8 +733,8 @@ static int phantun_validate_keepalive_jiffies(void) {
     return 0;
 }
 
-static int phantun_parse_config(struct phantun_config *cfg) {
-    unsigned int i;
+static int phantun_parse_config(struct phantun_config *cfg,
+                                struct phantun_selector_snapshot *snap) {
     int ret;
 
     ret = phantun_parse_managed_netns(&cfg->managed_netns);
@@ -366,42 +744,25 @@ static int phantun_parse_config(struct phantun_config *cfg) {
     ret = phantun_parse_ip_families(&cfg->enabled_families);
     if (ret)
         return ret;
-    if (!managed_local_ports_count && !managed_remote_peers_count) {
+
+    ret = phantun_parse_managed_local_ports_str(managed_local_ports_raw, snap->local_ports,
+                                                &snap->local_ports_count);
+    if (ret)
+        return ret;
+
+    ret = phantun_parse_managed_remote_peers_str(managed_remote_peers_raw, cfg->enabled_families,
+                                                 snap->remote_peers, &snap->remote_peers_count);
+    if (ret)
+        return ret;
+
+    if (!snap->local_ports_count && !snap->remote_peers_count) {
         pht_pr_err("at least one selector entry is required\n");
         return -EINVAL;
     }
 
-    for (i = 0; i < managed_local_ports_count; i++) {
-        if (!managed_local_ports[i] || managed_local_ports[i] > U16_MAX) {
-            pht_pr_err("managed_local_ports[%u] must be between 1 and 65535\n", i);
-            return -EINVAL;
-        }
-        cfg->managed_local_ports[i] = (u16)managed_local_ports[i];
-    }
-    cfg->managed_local_ports_count = managed_local_ports_count;
-
-    ret = phantun_snapshot_reserved_local_ports(cfg);
+    ret = phantun_snapshot_reserved_local_ports(cfg, snap);
     if (ret)
         return ret;
-
-    for (i = 0; i < managed_remote_peers_count; i++) {
-        struct pht_managed_peer *parsed_peer = &cfg->managed_remote_peers[i];
-
-        ret = phantun_parse_managed_remote_peer(managed_remote_peers[i], parsed_peer);
-        if (ret) {
-            pht_pr_err("managed_remote_peers[%u] must be valid x.y.z.w:p or [IPv6]:p\n", i);
-            return ret;
-        }
-        if (parsed_peer->addr.family == AF_INET && !(cfg->enabled_families & PHT_FAMILY_IPV4)) {
-            pht_pr_err("managed_remote_peers[%u] is IPv4 but ip_families disables IPv4\n", i);
-            return -EINVAL;
-        }
-        if (parsed_peer->addr.family == AF_INET6 && !(cfg->enabled_families & PHT_FAMILY_IPV6)) {
-            pht_pr_err("managed_remote_peers[%u] is IPv6 but ip_families disables IPv6\n", i);
-            return -EINVAL;
-        }
-    }
-    cfg->managed_remote_peers_count = managed_remote_peers_count;
 
     if (!handshake_timeout_ms) {
         pht_pr_err("handshake_timeout_ms must be greater than zero\n");
@@ -590,32 +951,45 @@ static unsigned int phantun_compute_effective_replacement_protect_ms(void) {
     return min(replacement_quarantine_ms, handshake_budget_ms);
 }
 
-static int phantun_build_config(void) {
+static int phantun_build_config(struct phantun_selector_snapshot **out_snap) {
+    struct phantun_selector_snapshot *snap;
     void *payload;
     int ret;
+
+    snap = kzalloc(sizeof(*snap), GFP_KERNEL);
+    if (!snap)
+        return -ENOMEM;
 
     /* No hook or namespace reader exists until module initialization attaches
      * them after this function succeeds. Keep decoded payload ownership here.
      */
     memset(&phantun_cfg, 0, sizeof(phantun_cfg));
-    ret = phantun_parse_config(&phantun_cfg);
-    if (ret)
+    ret = phantun_parse_config(&phantun_cfg, snap);
+    if (ret) {
+        kfree(snap);
         return ret;
+    }
 
     ret = phantun_parse_payload_param(handshake_request, &payload,
                                       &phantun_cfg.handshake_request_len);
-    if (ret)
+    if (ret) {
+        kfree(snap);
         return ret;
+    }
     phantun_cfg.handshake_request = payload;
 
     ret = phantun_parse_payload_param(handshake_response, &payload,
                                       &phantun_cfg.handshake_response_len);
-    if (ret)
+    if (ret) {
+        kfree(snap);
         return ret;
+    }
     phantun_cfg.handshake_response = payload;
     ret = phantun_validate_handshake_payload_lengths(&phantun_cfg);
-    if (ret)
+    if (ret) {
+        kfree(snap);
         return ret;
+    }
 
     phantun_cfg.handshake_timeout_ms = handshake_timeout_ms;
     phantun_cfg.handshake_retries = handshake_retries;
@@ -629,20 +1003,23 @@ static int phantun_build_config(void) {
     phantun_cfg.effective_replacement_protect_ms =
         phantun_compute_effective_replacement_protect_ms();
 
+    rcu_assign_pointer(phantun_cfg.selectors, snap);
+    atomic64_set(&phantun_config_gen, 0);
+    *out_snap = snap;
     return 0;
 }
 
-static void phantun_log_config(void) {
+static void phantun_log_config(const struct phantun_selector_snapshot *snap) {
     unsigned int i;
 
     pht_pr_info("loading with %u managed local port(s) and %u managed remote peers(s):\n",
-                phantun_cfg.managed_local_ports_count, phantun_cfg.managed_remote_peers_count);
+                snap->local_ports_count, snap->remote_peers_count);
 
-    for (i = 0; i < phantun_cfg.managed_local_ports_count; i++)
-        pht_pr_info("  managed_local_ports[%u] = %u\n", i, phantun_cfg.managed_local_ports[i]);
+    for (i = 0; i < snap->local_ports_count; i++)
+        pht_pr_info("  managed_local_ports[%u] = %u\n", i, snap->local_ports[i]);
 
-    for (i = 0; i < phantun_cfg.managed_remote_peers_count; i++) {
-        const struct pht_managed_peer *peer = &phantun_cfg.managed_remote_peers[i];
+    for (i = 0; i < snap->remote_peers_count; i++) {
+        const struct pht_managed_peer *peer = &snap->remote_peers[i];
 
         if (peer->addr.family == AF_INET)
             pht_pr_info("  managed_remote_peers[%u] = %pI4:%u\n", i, &peer->addr.v4,
@@ -652,7 +1029,7 @@ static void phantun_log_config(void) {
                         ntohs(peer->port));
     }
 
-    if (phantun_cfg.managed_local_ports_count && !phantun_cfg.managed_remote_peers_count) {
+    if (snap->local_ports_count && !snap->remote_peers_count) {
         pht_pr_info("  reserved_local_ports = %s\n", reserved_local_ports && *reserved_local_ports
                                                          ? reserved_local_ports
                                                          : "<disabled>");
@@ -678,6 +1055,24 @@ static void phantun_log_config(void) {
 }
 
 void phantun_config_exit(void) {
+    struct phantun_selector_snapshot *snap;
+
+    mutex_lock(&phantun_config_mutex);
+    phantun_config_phase = PHT_CFG_PHASE_UNLOADING;
+    snap = rcu_dereference_protected(phantun_cfg.selectors,
+                                     lockdep_is_held(&phantun_config_mutex));
+    RCU_INIT_POINTER(phantun_cfg.selectors, NULL);
+    kfree(managed_local_ports_raw);
+    managed_local_ports_raw = NULL;
+    kfree(managed_remote_peers_raw);
+    managed_remote_peers_raw = NULL;
+    mutex_unlock(&phantun_config_mutex);
+
+    if (snap) {
+        synchronize_rcu();
+        kfree(snap);
+    }
+
     kfree(phantun_cfg.handshake_response);
     phantun_cfg.handshake_response = NULL;
     phantun_cfg.handshake_response_len = 0;
@@ -687,12 +1082,18 @@ void phantun_config_exit(void) {
 }
 
 int phantun_config_init(void) {
-    int ret = phantun_build_config();
+    struct phantun_selector_snapshot *snap = NULL;
+    int ret;
 
+    mutex_lock(&phantun_config_mutex);
+    phantun_config_phase = PHT_CFG_PHASE_INITIALIZING;
+    ret = phantun_build_config(&snap);
+    mutex_unlock(&phantun_config_mutex);
     if (ret) {
         phantun_config_exit();
         return ret;
     }
-    phantun_log_config();
+
+    phantun_log_config(snap);
     return 0;
 }

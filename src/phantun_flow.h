@@ -316,5 +316,8 @@ void pht_flow_cancel_retransmit(struct pht_flow *flow);
 unsigned int pht_flow_invalidate_egress_ifindex(struct pht_flow_table *table, int ifindex);
 unsigned int pht_flow_invalidate_local_addr(struct pht_flow_table *table,
                                             const struct pht_addr *addr);
+unsigned int
+pht_flow_invalidate_mismatched_selectors(struct pht_flow_table *table,
+                                         const struct phantun_selector_snapshot *snap);
 
 #endif
