@@ -2,6 +2,8 @@
 //
 // Copyright (C) 2026 Bin Jin. All Rights Reserved.
 #include <linux/inetdevice.h>
+#include <linux/list.h>
+#include <linux/mutex.h>
 #include <linux/net.h>
 #include <linux/net_namespace.h>
 #include <linux/netdevice.h>
@@ -21,6 +23,12 @@
 #include "phantun_flow.h"
 
 static unsigned int phantun_net_id;
+/* Protects phantun_active_nets and keeps managed namespaces alive across
+ * synchronous selector hot-reload teardown. Lock order:
+ * phantun_config_mutex -> phantun_netns_lock -> bucket->lock -> flow->lock -> half_open_lock.
+ */
+static DEFINE_MUTEX(phantun_netns_lock);
+static LIST_HEAD(phantun_active_nets);
 static struct notifier_block phantun_inetaddr_nb;
 #if IS_ENABLED(CONFIG_IPV6)
 static struct notifier_block phantun_inet6addr_nb;
@@ -28,8 +36,10 @@ static struct notifier_block phantun_inet6addr_nb;
 
 struct phantun_net {
     struct pht_flow_table flows;
+    struct list_head active_node;
     struct notifier_block netdev_nb;
     bool flow_table_ready;
+    bool listed;
     bool active;
     bool netdev_notifier_registered;
     bool hooks_v4_registered;
@@ -388,6 +398,18 @@ static void phantun_net_cleanup(struct net *net, struct phantun_net *pnet) {
     pnet->flow_table_ready = false;
 }
 
+static void phantun_net_unlist(struct phantun_net *pnet) {
+    if (!pnet)
+        return;
+
+    mutex_lock(&phantun_netns_lock);
+    if (pnet->listed) {
+        list_del_init(&pnet->active_node);
+        pnet->listed = false;
+    }
+    mutex_unlock(&phantun_netns_lock);
+}
+
 static int __net_init phantun_net_init(struct net *net) {
     struct phantun_net *pnet = net_generic(net, phantun_net_id);
     struct pht_flow_table *flows;
@@ -396,6 +418,7 @@ static int __net_init phantun_net_init(struct net *net) {
         return -EINVAL;
 
     memset(pnet, 0, sizeof(*pnet));
+    INIT_LIST_HEAD(&pnet->active_node);
     if (!phantun_netns_selected(net))
         return 0;
 
@@ -406,6 +429,14 @@ static int __net_init phantun_net_init(struct net *net) {
         return ret;
     }
     pnet->flow_table_ready = true;
+
+    /* List the namespace before registering hooks so any concurrent selector
+     * hot-reload is guaranteed to see every namespace that can create flows.
+     */
+    mutex_lock(&phantun_netns_lock);
+    list_add_tail(&pnet->active_node, &phantun_active_nets);
+    pnet->listed = true;
+    mutex_unlock(&phantun_netns_lock);
 
     pnet->netdev_nb.notifier_call = phantun_netdev_event;
     ret = register_netdevice_notifier_net(net, &pnet->netdev_nb);
@@ -451,6 +482,7 @@ static int __net_init phantun_net_init(struct net *net) {
 
 err_attach:
     phantun_net_withdraw_hooks(net, pnet);
+    phantun_net_unlist(pnet);
     /* A failed nf_register_net_hooks() can have published and withdrawn
      * individual hooks without setting either family registration flag.
      * Every initialized-table rollback must therefore wait unconditionally.
@@ -461,7 +493,10 @@ err_attach:
 }
 
 static void __net_exit phantun_net_pre_exit(struct net *net) {
-    phantun_net_withdraw_hooks(net, net_generic(net, phantun_net_id));
+    struct phantun_net *pnet = net_generic(net, phantun_net_id);
+
+    phantun_net_withdraw_hooks(net, pnet);
+    phantun_net_unlist(pnet);
 }
 
 static void __net_exit phantun_net_exit(struct net *net) {
@@ -525,4 +560,21 @@ void phantun_netns_exit(void) {
     if (phantun_cfg.enabled_families & PHT_FAMILY_IPV4)
         unregister_inetaddr_notifier(&phantun_inetaddr_nb);
     unregister_pernet_subsys(&phantun_pernet_ops);
+}
+
+unsigned int
+phantun_netns_invalidate_mismatched_selectors(const struct phantun_selector_snapshot *snap) {
+    struct phantun_net *pnet;
+    unsigned int total = 0;
+
+    if (!snap)
+        return 0;
+
+    mutex_lock(&phantun_netns_lock);
+    list_for_each_entry(pnet, &phantun_active_nets, active_node) {
+        total += pht_flow_invalidate_mismatched_selectors(&pnet->flows, snap);
+    }
+    mutex_unlock(&phantun_netns_lock);
+
+    return total;
 }

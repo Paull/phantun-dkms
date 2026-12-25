@@ -114,39 +114,17 @@ static bool phantun_pre_routing_targets_local_host(const struct net *net,
     }
 }
 
-static bool phantun_local_port_allowed(__be16 port) {
-    unsigned int i;
-
-    if (!phantun_cfg.managed_local_ports_count)
-        return true;
-
-    for (i = 0; i < phantun_cfg.managed_local_ports_count; i++) {
-        if (phantun_cfg.managed_local_ports[i] == ntohs(port))
-            return true;
-    }
-
-    return false;
-}
-
-static bool phantun_remote_peer_allowed(const struct pht_addr *addr, __be16 port) {
-    unsigned int i;
-
-    if (!phantun_cfg.managed_remote_peers_count)
-        return true;
-
-    for (i = 0; i < phantun_cfg.managed_remote_peers_count; i++) {
-        if (pht_addr_equal(&phantun_cfg.managed_remote_peers[i].addr, addr) &&
-            phantun_cfg.managed_remote_peers[i].port == port)
-            return true;
-    }
-
-    return false;
-}
-
 static bool phantun_selectors_allow(__be16 local_port, const struct pht_addr *remote_addr,
                                     __be16 remote_port) {
-    return phantun_local_port_allowed(local_port) &&
-           phantun_remote_peer_allowed(remote_addr, remote_port);
+    const struct phantun_selector_snapshot *snap;
+    bool allowed;
+
+    rcu_read_lock();
+    snap = rcu_dereference(phantun_cfg.selectors);
+    allowed = phantun_selector_snapshot_allows(snap, local_port, remote_addr, remote_port);
+    rcu_read_unlock();
+
+    return allowed;
 }
 
 static void phantun_fill_udp_endpoint_pair(const struct pht_l4_view *view,
@@ -2204,6 +2182,8 @@ static int __init phantun_init(void) {
     ret = phantun_netns_init();
     if (ret)
         goto err_sysfs;
+
+    phantun_config_enable_runtime();
     return 0;
 
 err_sysfs:
@@ -2214,6 +2194,7 @@ err_config:
 }
 
 static void __exit phantun_exit(void) {
+    phantun_config_disable_runtime();
     phantun_netns_exit();
     pht_stats_exit_sysfs();
     phantun_config_exit();

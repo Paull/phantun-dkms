@@ -1553,3 +1553,64 @@ unsigned int pht_flow_invalidate_local_addr(struct pht_flow_table *table,
     match.local_addr = *addr;
     return pht_flow_invalidate_matching(table, pht_flow_matches_local_addr_locked, &match);
 }
+
+/* Selector hot-reload invalidation runs in process context under
+ * phantun_netns_lock after synchronize_rcu() has guaranteed all hooks observe
+ * @snap. Matching flows are untouched; mismatched non-DEAD flows are unhashed
+ * without recording retired sequence state and finalized synchronously so RST
+ * transmission and timer shutdown finish before sysfs write returns.
+ */
+unsigned int
+pht_flow_invalidate_mismatched_selectors(struct pht_flow_table *table,
+                                         const struct phantun_selector_snapshot *snap) {
+    LIST_HEAD(invalidated);
+    struct pht_flow *flow;
+    struct pht_flow *next;
+    unsigned int count = 0;
+    unsigned int i;
+
+    if (!table || !snap)
+        return 0;
+
+    for (i = 0; i < PHT_FLOW_BUCKETS; i++) {
+        struct pht_flow_bucket *bucket = &table->buckets[i];
+        struct hlist_node *tmp;
+
+        spin_lock_bh(&bucket->lock);
+        hlist_for_each_entry_safe(flow, tmp, &bucket->head, hnode) {
+            struct dst_entry *dead_dst = NULL;
+            bool invalidate = false;
+
+            if (phantun_selector_snapshot_allows(snap, flow->endpoints.local_port,
+                                                 &flow->endpoints.remote_addr,
+                                                 flow->endpoints.remote_port))
+                continue;
+
+            spin_lock(&flow->lock);
+            if (flow->state != PHT_FLOW_STATE_DEAD) {
+                flow->state = PHT_FLOW_STATE_DEAD;
+                flow->finalize_send_rst = true;
+                dead_dst = pht_flow_tx_dst_cache_reset_locked(&flow->tx_dst_cache);
+                invalidate = true;
+            }
+            spin_unlock(&flow->lock);
+            dst_release(dead_dst);
+            if (!invalidate)
+                continue;
+
+            pht_flow_untrack_half_open(flow);
+            hlist_del_init(&flow->hnode);
+            pht_stats_dec(PHT_STAT_FLOWS_CURRENT);
+            list_add_tail(&flow->gc_node, &invalidated);
+            count++;
+        }
+        spin_unlock_bh(&bucket->lock);
+    }
+
+    list_for_each_entry_safe(flow, next, &invalidated, gc_node) {
+        list_del_init(&flow->gc_node);
+        pht_flow_finalize_one(flow);
+    }
+
+    return count;
+}

@@ -64,6 +64,12 @@ PHT_STAT_ATTR(tcp_unknown_tuple_rejected, PHT_STAT_TCP_UNKNOWN_TUPLE_REJECTED);
 PHT_STAT_ATTR(bad_checksum_dropped, PHT_STAT_BAD_CHECKSUM_DROPPED);
 PHT_STAT_ATTR(oversized_payloads_dropped, PHT_STAT_OVERSIZED_PAYLOADS_DROPPED);
 
+static ssize_t config_generation_show(struct kobject *kobj, struct kobj_attribute *attr,
+                                      char *buf) {
+    return sysfs_emit(buf, "%llu\n", (unsigned long long)phantun_config_generation());
+}
+static struct kobj_attribute config_generation_attr = __ATTR_RO(config_generation);
+
 static struct attribute *pht_stats_attrs[] = {
     &flows_created_attr.attr,
     &flows_established_attr.attr,
@@ -95,6 +101,7 @@ static struct attribute *pht_stats_attrs[] = {
     &tcp_unknown_tuple_rejected_attr.attr,
     &bad_checksum_dropped_attr.attr,
     &oversized_payloads_dropped_attr.attr,
+    &config_generation_attr.attr,
     NULL,
 };
 

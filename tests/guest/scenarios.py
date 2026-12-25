@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import select
@@ -6,6 +7,7 @@ import socket
 import subprocess
 import struct
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -1472,6 +1474,53 @@ def capture_udp_packets(config):
     _emit({"packets": packets})
 
 
+def hot_reload_stress(config):
+    """Concurrently write valid and invalid selector updates across threads."""
+    iterations = int(config.get("iterations", 20))
+    workers = config["workers"]
+    lock = threading.Lock()
+    succeeded = 0
+    failed_einval = 0
+    unexpected_errors = []
+
+    def run_worker(worker_cfg):
+        nonlocal succeeded, failed_einval
+        param_path = Path(worker_cfg["path"])
+        values = worker_cfg["values"]
+        for i in range(iterations):
+            value = values[i % len(values)]
+            try:
+                param_path.write_text(value)
+            except OSError as exc:
+                with lock:
+                    if exc.errno == errno.EINVAL:
+                        failed_einval += 1
+                    else:
+                        unexpected_errors.append(
+                            {"path": str(param_path), "value": value, "errno": exc.errno, "msg": str(exc)}
+                        )
+            else:
+                with lock:
+                    succeeded += 1
+
+    threads = [threading.Thread(target=run_worker, args=(cfg,)) for cfg in workers]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    _emit(
+        {
+            "succeeded": succeeded,
+            "failed_einval": failed_einval,
+            "unexpected_errors": unexpected_errors,
+            "local_ports": Path("/sys/module/phantun/parameters/managed_local_ports").read_text().strip(),
+            "remote_peers": Path("/sys/module/phantun/parameters/managed_remote_peers").read_text().strip(),
+            "config_generation": int(Path("/sys/module/phantun/stats/config_generation").read_text().strip()),
+        }
+    )
+
+
 SCENARIOS = {
     "ping_server": ping_server,
     "ping_client": ping_client,
@@ -1506,6 +1555,7 @@ SCENARIOS = {
     "ack_suppression_barrier_client": ack_suppression_barrier_client,
     "multi_server": multi_server,
     "multi_client": multi_client,
+    "hot_reload_stress": hot_reload_stress,
 }
 
 

@@ -258,8 +258,8 @@ Use `reserved_local_ports` only when you want `phantun-dkms` to proactively clai
 
 | Parameter | Type | Default | Meaning |
 |---|---|---:|---|
-| `managed_local_ports` | integer array, max 64 | empty | Local ports the module owns. For WireGuard, usually the local listen port. |
-| `managed_remote_peers` | string array, max 64 | empty | Exact peers in `x.y.z.w:p` or `[IPv6]:p` form. |
+| `managed_local_ports` | comma-separated ports, max 64 (`0644`) | empty | Local ports the module owns. For WireGuard, usually the local listen port. Writable at runtime via sysfs for atomic hot-reload. |
+| `managed_remote_peers` | comma-separated peers, max 64 (`0644`) | empty | Exact peers in `x.y.z.w:p` or `[IPv6]:p` form. Writable at runtime via sysfs for atomic hot-reload. |
 | `ip_families` | string | `both` | Enabled translation families: `both`, `ipv4`, or `ipv6`. |
 | `managed_netns` | string | `init` | Namespace attachment scope: `init` for the initial network namespace only, or `all` for every network namespace. |
 
@@ -269,6 +269,20 @@ Validation rules:
 - `managed_netns`: `init` or `all`
 - `managed_remote_peers`: valid `IPv4:port` or bracketed `[IPv6]:port`
 - at least one selector list required
+
+#### Runtime selector hot-reload
+
+Both `managed_local_ports` and `managed_remote_peers` can be updated at runtime without reloading the module:
+
+```bash
+echo '198.51.100.20:51820,203.0.113.30:51820' | sudo tee /sys/module/phantun/parameters/managed_remote_peers
+echo '51820,51821' | sudo tee /sys/module/phantun/parameters/managed_local_ports
+```
+
+- Writing an empty or whitespace-only string clears that selector dimension as long as the other dimension remains non-empty.
+- Invalid writes (syntax error, out-of-range port, more than 64 entries, family disabled by `ip_families`, empty comma tokens, or clearing the last non-empty selector) fail atomically with `-EINVAL` and leave the active configuration, `config_generation`, and live flows unchanged.
+- Existing flows that still match the new selectors continue without interruption; mismatched flows across all managed namespaces are torn down synchronously with TCP `RST` before the sysfs write returns.
+- `reserved_local_ports` stays load-time read-only (`0444`) and is not modified by runtime selector updates.
 
 ### Optional local TCP reservation
 
@@ -552,6 +566,8 @@ can increment both an aggregate and a more specific reason counter:
 | `tcp_unknown_tuple_rejected` | Owned fake-TCP packets with no live flow rejected because they were not valid new openers. Also increments `tcp_protocol_rejected`; misaligned bare SYNs use `tcp_misaligned_syn_rejected` instead. |
 | `bad_checksum_dropped` | Fake-TCP packets dropped due to invalid TCP checksum. These are not counted as protocol rejections. |
 | `oversized_payloads_dropped` | Payloads too large for module limits, plus established sends whose generated fake TCP exceeds the current route MTU. Outbound oversized UDP also increments `udp_packets_dropped`; inbound oversized fake-TCP also increments `tcp_protocol_rejected` when rejected with RST. |
+| **Runtime configuration** | |
+| `config_generation` | Monotonic selector configuration generation. Starts at `0` on module load and increments by `1` after each successful runtime hot-reload of `managed_local_ports` or `managed_remote_peers`. Failed writes do not increment it. |
 
 ## Build, reload, unload
 
