@@ -60,6 +60,7 @@ MODULE_STAT_NAMES = (
     "tcp_unknown_tuple_rejected",
     "bad_checksum_dropped",
     "oversized_payloads_dropped",
+    "config_generation",
 )
 
 
