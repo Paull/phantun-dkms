@@ -89,6 +89,7 @@ Test modules are grouped by the behavior under test, not by address family; IPv6
 | `tests/test_module_stats.py` | `/sys/module/phantun/stats/*` counters and `skb:kfree_skb` drop attribution |
 | `tests/test_port_reservation.py` | `reserved_local_ports` TCP reservations across selector modes, namespaces, and address families |
 | `tests/test_selectors.py` | Which traffic is owned: `managed_local_ports`, `managed_remote_peers`, `managed_netns`, `ip_families`, loopback, and dropping raw UDP sent to owned ports (fragments, IPv6 Destination Options) |
+| `tests/test_hot_reload.py` | Runtime atomic hot-reload of `managed_local_ports` and `managed_remote_peers` via sysfs: IPv4/IPv6 updates, clearing one dimension, zero-disruption preservation of retained flows, synchronous RST teardown of mismatched flows, atomic `-EINVAL` rejection, and concurrent write serialization |
 | `tests/test_translation.py` | Basic UDP to fake-TCP translation: IPv4/IPv6 ping-pong, echo, four concurrent channels, zero-length UDP |
 | `tests/test_checksums.py` | Generated fake-TCP checksum state, reinjected UDP checksums at payload and GSO boundaries in both families, inbound bad-checksum drops |
 | `tests/test_payload_size.py` | Established-flow UDP GSO superframes, oversized and path-MTU payloads in both directions |

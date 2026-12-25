@@ -255,6 +255,16 @@ Peer-only caveat:
 - inbound TCP ownership becomes broad for that remote `IPv4:port` or `[IPv6]:port`
 - use peer-only mode only when that remote peer is dedicated to this translator
 
+#### Runtime atomic selector hot-reload
+
+`managed_local_ports` and `managed_remote_peers` are writable (`0644`) module parameters backed by an RCU-published `struct phantun_selector_snapshot` (`phantun_cfg.selectors`):
+
+- **Lock-free data plane**: `phantun_selectors_allow()` takes a single `rcu_read_lock()` and evaluates both local-port and remote-peer rules against one snapshot so updates never tear across dimensions.
+- **Serialized validation and publication**: runtime writes serialize under `phantun_config_mutex`, parse comma-separated entries with the same rules as module load (blank or whitespace-only input clears that dimension, empty comma items such as `"2222,"` are rejected with `-EINVAL`, and the combined snapshot must keep at least one selector entry), then publish via `rcu_assign_pointer()` + `synchronize_rcu()`.
+- **Synchronous mismatched-flow teardown**: after `synchronize_rcu()`, `phantun_netns_invalidate_mismatched_selectors()` walks all active managed namespaces under `phantun_netns_lock` (lock order: `phantun_config_mutex` -> `phantun_netns_lock` -> `bucket->lock` -> `flow->lock` -> `half_open_lock`). Flows that still match the new snapshot are completely untouched; mismatched non-`DEAD` flows are unhashed without populating `retired_head` and finalized synchronously (sending TCP `RST`, stopping retransmit timers, and releasing table references) before the sysfs write returns.
+- **Observability and lifecycle**: `/sys/module/phantun/stats/config_generation` starts at `0` on load and increments by `1` after each successful hot-reload. `phantun_exit()` disables runtime updates under `phantun_config_mutex` (subsequent writes return `-ENODEV`) before tearing down namespaces and freeing the snapshot.
+- `reserved_local_ports` remains load-time static (`0444`) and is not dynamically re-bound on hot-reload.
+
 ### 4.4 Optional local TCP reservation guard
 
 Local-only mode selects inbound fake TCP by destination port, but selector ownership alone does not make the module the real TCP owner of that port. Operators that want the kernel to reject competing TCP listeners can configure `reserved_local_ports`.
