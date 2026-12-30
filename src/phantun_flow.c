@@ -97,70 +97,125 @@ static void pht_flow_free(struct pht_flow *flow) {
     kfree(flow);
 }
 
-static int pht_flow_send_local_rst(struct pht_flow *flow) {
-    struct pht_endpoint_pair ep;
-    struct pht_tx_meta meta;
-    u32 seq;
-    int ifindex;
-    int ret;
-
-    if (!flow || !flow->table || !flow->table->net)
-        return -EINVAL;
-
-    spin_lock_bh(&flow->lock);
-    ep = flow->endpoints;
-    meta = flow->local_tx_meta;
-    seq = flow->seq;
-    spin_unlock_bh(&flow->lock);
-
-    ret = pht_emit_fake_tcp(flow->table->net, &ep, seq, 0, PHT_TCP_FLAG_RST, NULL, 0, &meta,
-                            &ifindex);
-    if (!ret) {
-        pht_flow_set_egress_ifindex(flow, ifindex);
-        pht_stats_inc(PHT_STAT_RST_SENT);
-    }
-    return ret;
-}
-
-static int pht_flow_retransmit_now(struct pht_flow *flow) {
-    struct pht_endpoint_pair ep;
-    struct pht_tx_meta meta;
+struct pht_control_segment {
     u32 seq;
     u32 ack;
-    enum pht_flow_state state;
-    u8 flags = 0;
+    u8 flags;
+    const void *payload;
+    unsigned int payload_len;
+    bool is_activity;
+};
+
+/* Returns false if the current state no longer calls for this packet. */
+static bool pht_flow_control_segment_locked(const struct pht_flow *flow, enum pht_control_kind kind,
+                                            struct pht_control_segment *seg) {
+    const struct phantun_config *cfg = flow->table->cfg;
+
+    lockdep_assert_held(&flow->lock);
+    /* Unless changed below: a bare ACK at the current send position. */
+    *seg = (struct pht_control_segment){
+        .seq = flow->seq,
+        .ack = flow->ack,
+        .flags = PHT_TCP_FLAG_ACK,
+    };
+
+    switch (kind) {
+    case PHT_CONTROL_HANDSHAKE_RETRY:
+        if (flow->state == PHT_FLOW_STATE_SYN_SENT) {
+            seg->seq = flow->local_isn;
+            seg->ack = 0;
+            seg->flags = PHT_TCP_FLAG_SYN;
+            return true;
+        }
+        if (flow->state != PHT_FLOW_STATE_SYN_RCVD)
+            return false;
+        fallthrough;
+    case PHT_CONTROL_SYNACK:
+        seg->seq = flow->local_isn;
+        seg->ack = flow->peer_syn_next;
+        seg->flags = PHT_TCP_FLAG_SYN | PHT_TCP_FLAG_ACK;
+        return true;
+    case PHT_CONTROL_HANDSHAKE_REQUEST:
+        seg->seq = flow->local_isn + 1;
+        seg->payload = cfg->handshake_request;
+        seg->payload_len = cfg->handshake_request_len;
+        seg->is_activity = true;
+        return true;
+    case PHT_CONTROL_HANDSHAKE_RESPONSE:
+        seg->seq = flow->local_isn + 1;
+        seg->payload = cfg->handshake_response;
+        seg->payload_len = cfg->handshake_response_len;
+        seg->is_activity = true;
+        return true;
+    case PHT_CONTROL_IDLE_ACK:
+        seg->is_activity = true;
+        return true;
+    case PHT_CONTROL_KEEPALIVE:
+        return true;
+    /* These RSTs carry no ACK flag, so peers ignore the ack field. The two
+     * kinds differ only in what they leave in it.
+     */
+    case PHT_CONTROL_SEND_FAILURE_RST:
+        seg->flags = PHT_TCP_FLAG_RST;
+        return true;
+    case PHT_CONTROL_TEARDOWN_RST:
+        seg->ack = 0;
+        seg->flags = PHT_TCP_FLAG_RST;
+        return true;
+    }
+    return false;
+}
+
+int pht_flow_send_control(struct pht_flow *flow, enum pht_control_kind kind,
+                          const struct pht_tx_meta *meta) {
+    struct pht_control_segment seg;
+    struct pht_tx_meta cached_meta;
+    bool wanted;
     int ifindex;
     int ret;
 
-    if (!flow || !flow->table || !flow->table->net)
-        return -EINVAL;
     spin_lock_bh(&flow->lock);
-    state = flow->state;
-    ep = flow->endpoints;
-    meta = flow->local_tx_meta;
-    seq = flow->seq;
-    ack = flow->ack;
-    if (state == PHT_FLOW_STATE_SYN_SENT) {
-        seq = flow->local_isn;
-        ack = 0;
-        flags = PHT_TCP_FLAG_SYN;
-    } else if (state == PHT_FLOW_STATE_SYN_RCVD) {
-        seq = flow->local_isn;
-        ack = flow->peer_syn_next;
-        flags = PHT_TCP_FLAG_SYN | PHT_TCP_FLAG_ACK;
+    wanted = pht_flow_control_segment_locked(flow, kind, &seg);
+    if (!meta) {
+        cached_meta = flow->local_tx_meta;
+        meta = &cached_meta;
+    }
+    spin_unlock_bh(&flow->lock);
+    if (!wanted)
+        return 0;
+
+    /* Endpoints are immutable after create, so they need no snapshot. */
+    ret = pht_emit_fake_tcp(flow->table->net, &flow->endpoints, seg.seq, seg.ack, seg.flags,
+                            seg.payload, seg.payload_len, meta, &ifindex);
+    if (ret)
+        return ret;
+
+    spin_lock_bh(&flow->lock);
+    if (flow->state != PHT_FLOW_STATE_DEAD) {
+        flow->egress_ifindex = ifindex;
+        if (seg.is_activity)
+            flow->last_activity_jiffies = jiffies;
     }
     spin_unlock_bh(&flow->lock);
 
-    if (!flags)
-        return 0;
-
-    ret = pht_emit_fake_tcp(flow->table->net, &ep, seq, ack, flags, NULL, 0, &meta, &ifindex);
-    if (!ret)
-        pht_flow_set_egress_ifindex(flow, ifindex);
-    return ret;
+    switch (kind) {
+    case PHT_CONTROL_HANDSHAKE_REQUEST:
+        pht_stats_inc(PHT_STAT_REQUEST_PAYLOADS_INJECTED);
+        break;
+    case PHT_CONTROL_HANDSHAKE_RESPONSE:
+        pht_stats_inc(PHT_STAT_RESPONSE_PAYLOADS_INJECTED);
+        break;
+    case PHT_CONTROL_SEND_FAILURE_RST:
+    case PHT_CONTROL_TEARDOWN_RST:
+        pht_stats_inc(PHT_STAT_RST_SENT);
+        break;
+    default:
+        break;
+    }
+    return 0;
 }
 
-static bool pht_flow_unhash_and_queue_finalize(struct pht_flow *flow, bool send_rst);
+static void pht_flow_unhash_and_queue_finalize(struct pht_flow *flow, bool send_rst);
 static void pht_flow_queue_finalize(struct pht_flow *flow, bool send_rst);
 
 static void pht_flow_finalize_worker(struct work_struct *work);
@@ -201,7 +256,7 @@ static void pht_flow_retransmit_timer(struct timer_list *timer) {
     next = jiffies + flow->table->handshake_timeout_jiffies;
     spin_unlock_bh(&flow->lock);
 
-    if (pht_flow_retransmit_now(flow))
+    if (pht_flow_send_control(flow, PHT_CONTROL_HANDSHAKE_RETRY, NULL))
         pht_pr_warn_rl("failed to retransmit half-open flow packet\n");
 
     spin_lock_bh(&flow->lock);
@@ -381,7 +436,7 @@ static void pht_flow_finalize_one(struct pht_flow *flow) {
     spin_unlock_bh(&flow->lock);
 
     if (send_rst)
-        pht_flow_send_local_rst(flow);
+        pht_flow_send_control(flow, PHT_CONTROL_TEARDOWN_RST, NULL);
     pht_flow_reset_tx_dst_cache(flow);
     pht_flow_shutdown_retransmit_sync(flow);
     pht_flow_put(flow);
@@ -448,6 +503,7 @@ int pht_flow_table_init(struct pht_flow_table *table, struct net *net,
     }
     table->handshake_retries = cfg->handshake_retries;
     table->net = net;
+    table->cfg = cfg;
     INIT_DELAYED_WORK(&table->gc_work, pht_flow_gc_worker);
     INIT_WORK(&table->finalize_work, pht_flow_finalize_worker);
     schedule_delayed_work(&table->gc_work, table->gc_interval_jiffies);
@@ -484,12 +540,11 @@ static void pht_flow_detach_all(struct pht_flow_table *table, struct list_head *
  * trigger packet. The matching RST is sent later, after the flow is detached
  * and no bucket or flow lock is held.
  */
-static bool pht_flow_gc_detach_expired(struct pht_flow_table *table, struct list_head *expired,
+static void pht_flow_gc_detach_expired(struct pht_flow_table *table, struct list_head *expired,
                                        struct list_head *keepalives,
                                        struct sk_buff_head *reinject_list) {
     unsigned int i;
     unsigned long now = jiffies;
-    bool found = false;
 
     for (i = 0; i < PHT_FLOW_BUCKETS; i++) {
         struct pht_flow_bucket *bucket = &table->buckets[i];
@@ -556,12 +611,9 @@ static bool pht_flow_gc_detach_expired(struct pht_flow_table *table, struct list
             hlist_del_init(&flow->hnode);
             pht_stats_dec(PHT_STAT_FLOWS_CURRENT);
             list_add_tail(&flow->gc_node, expired);
-            found = true;
         }
         spin_unlock_bh(&bucket->lock);
     }
-
-    return found;
 }
 
 /* Keepalive candidates are collected under bucket locks with a temporary ref,
@@ -572,14 +624,8 @@ static bool pht_flow_gc_detach_expired(struct pht_flow_table *table, struct list
  */
 static void pht_flow_emit_keepalives(struct pht_flow_table *table, struct list_head *keepalives) {
     while (!list_empty(keepalives)) {
-        struct pht_endpoint_pair ep;
-        struct pht_tx_meta meta;
         struct pht_flow *flow = list_first_entry(keepalives, struct pht_flow, keepalive_node);
-        u32 seq;
         u64 now;
-        u32 ack;
-        int ifindex;
-        int ret;
         bool live;
 
         list_del_init(&flow->keepalive_node);
@@ -588,21 +634,12 @@ static void pht_flow_emit_keepalives(struct pht_flow_table *table, struct list_h
         now = get_jiffies_64();
         live = flow->state == PHT_FLOW_STATE_ESTABLISHED &&
                time_after_eq64(now, flow->next_probe_jiffies);
-        if (live) {
+        if (live)
             flow->next_probe_jiffies = now + table->keepalive_interval_jiffies;
-            ep = flow->endpoints;
-            seq = flow->seq;
-            ack = flow->ack;
-            meta = flow->local_tx_meta;
-        }
         spin_unlock_bh(&flow->lock);
 
-        if (live && table->net) {
-            ret = pht_emit_fake_tcp(table->net, &ep, seq, ack, PHT_TCP_FLAG_ACK, NULL, 0, &meta,
-                                    &ifindex);
-            if (!ret)
-                pht_flow_set_egress_ifindex(flow, ifindex);
-        }
+        if (live)
+            pht_flow_send_control(flow, PHT_CONTROL_KEEPALIVE, NULL);
 
         pht_flow_put(flow);
     }
@@ -787,23 +824,24 @@ static bool pht_flow_tx_cache_generation_matches_locked(const struct pht_flow *f
            pht_flow_tx_cache_key_matches_flow_locked(flow, key);
 }
 
-int pht_flow_emit_established_payload(struct pht_flow *flow, struct net *net,
-                                      const struct pht_endpoint_pair *ep, u32 seq, u32 ack,
-                                      const struct sk_buff *src, unsigned int payload_offset,
-                                      size_t payload_len, const struct pht_tx_meta *meta,
-                                      int *out_ifindex) {
+int pht_flow_emit_established_payload(struct pht_flow *flow, const struct pht_endpoint_pair *ep,
+                                      u32 seq, u32 ack, const struct sk_buff *src,
+                                      unsigned int payload_offset, size_t payload_len,
+                                      const struct pht_tx_meta *meta, int *out_ifindex) {
     struct pht_tx_route_result route;
     struct pht_tx_route_key key;
     struct dst_entry *old_dst = NULL;
     struct dst_entry *send_dst;
     struct sk_buff *skb;
+    struct net *net;
     int ifindex = 0;
     int ret;
 
     if (out_ifindex)
         *out_ifindex = 0;
-    if (!flow || !net || !ep)
+    if (!flow || !ep)
         return -EINVAL;
+    net = flow->table->net;
 
     ret = pht_prepare_fake_tcp_ack_payload_from_skb(ep, seq, ack, src, payload_offset, payload_len,
                                                     meta, &skb);
@@ -951,13 +989,12 @@ struct pht_flow *pht_flow_create(struct pht_flow_table *table, const struct pht_
     return flow;
 }
 
-static bool pht_flow_unhash_and_queue_finalize(struct pht_flow *flow, bool send_rst) {
+static void pht_flow_unhash_and_queue_finalize(struct pht_flow *flow, bool send_rst) {
     struct pht_flow_bucket *bucket;
     u32 idx;
-    bool removed = false;
 
     if (!flow || !flow->table)
-        return false;
+        return;
 
     idx = pht_flow_hash_key(flow->table, &flow->endpoints);
     bucket = &flow->table->buckets[idx];
@@ -966,11 +1003,8 @@ static bool pht_flow_unhash_and_queue_finalize(struct pht_flow *flow, bool send_
         hlist_del_init(&flow->hnode);
         pht_stats_dec(PHT_STAT_FLOWS_CURRENT);
         pht_flow_queue_finalize(flow, send_rst);
-        removed = true;
     }
     spin_unlock_bh(&bucket->lock);
-
-    return removed;
 }
 
 static int pht_flow_admit_half_open_locked(struct pht_flow_table *table, struct pht_flow *flow) {
@@ -1278,22 +1312,14 @@ void pht_flow_set_egress_ifindex(struct pht_flow *flow, int ifindex) {
     spin_unlock_bh(&flow->lock);
 }
 
-/* Queue metadata is exact per-skb metadata. The persistent local transmit
- * context is updated by every intercepted local outbound UDP packet before the
- * queue decision, including packets dropped because the bounded queue is full.
- */
-static void pht_flow_store_queued_tx_meta_locked(struct pht_flow *flow,
-                                                 const struct pht_tx_meta *meta) {
-    if (meta)
-        flow->queued_tx_meta = *meta;
-    else
-        pht_tx_meta_init(&flow->queued_tx_meta);
-}
-
 /* Only QUEUED transfers @skb. FULL retains ownership with the caller, while
  * RETRY asks LOCAL_OUT to dispatch against fresh state without touching skb or
  * metadata. Completion uses this lock too, so no stale half-open snapshot can
  * enqueue after the completion flush.
+ *
+ * Queue metadata is exact per-skb metadata. The persistent local transmit
+ * context is updated by every intercepted local outbound UDP packet before the
+ * queue decision, including packets dropped because the bounded queue is full.
  */
 enum pht_flow_queue_result pht_flow_queue_half_open_skb(struct pht_flow *flow, struct sk_buff *skb,
                                                         const struct pht_tx_meta *meta) {
@@ -1304,11 +1330,10 @@ enum pht_flow_queue_result pht_flow_queue_half_open_skb(struct pht_flow *flow, s
         spin_unlock_bh(&flow->lock);
         return PHT_FLOW_QUEUE_RETRY;
     }
-    if (meta)
-        flow->local_tx_meta = *meta;
+    flow->local_tx_meta = *meta;
     if (!flow->queued_skb) {
         flow->queued_skb = skb;
-        pht_flow_store_queued_tx_meta_locked(flow, meta);
+        flow->queued_tx_meta = *meta;
         flow->last_activity_jiffies = jiffies;
         result = PHT_FLOW_QUEUE_QUEUED;
     }
@@ -1333,7 +1358,7 @@ void pht_flow_set_queued_skb(struct pht_flow *flow, struct sk_buff *skb,
     spin_lock_bh(&flow->lock);
     old = flow->queued_skb;
     flow->queued_skb = skb;
-    pht_flow_store_queued_tx_meta_locked(flow, meta);
+    flow->queued_tx_meta = *meta;
     spin_unlock_bh(&flow->lock);
 
     kfree_skb(old);

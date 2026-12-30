@@ -42,22 +42,24 @@ jobs:
   test:
     name: Test Kernel ${{ matrix.kernel }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     needs:
       - build
     strategy:
       fail-fast: false
       matrix:
         kernel:
-          - v5.10.251
-          - v5.15.201
-          - v6.1.167
+          - v5.10.276
+          - v5.15.227
+          - v6.1.196
           - v6.8.12
-          - v6.12.80
+          - v6.12.123
           - v6.14.11
           - v6.17.12
-          - v6.18.21
-          - v7.2.6
-          - v7.3-rc3
+          - v6.18.71
+          - v7.2.15
+          - v7.3.11
+          - v7.4
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
@@ -66,6 +68,18 @@ jobs:
           sudo apt-get install --no-install-recommends -y dkms build-essential autoconf automake make \
             qemu-system-x86 virtiofsd python3-pytest linux-headers-generic pipx gcc-14 wireguard-tools
           pipx install virtme-ng
+      - name: Install gcc 16
+        # Kernels built with gcc 16 have headers that older gcc cannot compile, and
+        # Ubuntu 24.04 does not package it. Use kernel.org's toolchain for kernel builds.
+        env:
+          URL: https://cdn.kernel.org/pub/tools/crosstool/files/bin/x86_64/16.2.0/x86_64-gcc-16.2.0-nolibc-x86_64-linux.tar.xz
+          SHA256: efd8d47b271e6c35a86cf831dee8568e1c38215fb4bffaa373057b11ad93e583
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o /tmp/gcc.tar.xz "$URL"
+          echo "$SHA256  /tmp/gcc.tar.xz" | sha256sum --check
+          sudo tar -xJf /tmp/gcc.tar.xz -C /opt --no-same-owner
+          sudo ln -s /opt/gcc-16.2.0-nolibc/x86_64-linux/bin/x86_64-linux-gcc /usr/bin/gcc-16
+          gcc-16 --version
       - name: Cache Kernel
         uses: actions/cache@v4
         with:
