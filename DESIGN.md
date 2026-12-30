@@ -232,13 +232,14 @@ Selector modes:
 
 | Mode | Outbound match | Inbound fake-TCP match |
 |---|---|---|
+| Idle (both empty) | never matches (pass-through) | never matches (pass-through) |
 | Local-only | local source port | local destination port |
 | Peer-only | remote destination `IPv4/IPv6:UDP port` | remote source `IPv4/IPv6:TCP port` |
 | Intersection | both must match | both must match |
 
 Constraints:
 
-- at least one selector list must be non-empty
+- both selector lists may be empty (0-selector idle pass-through: `phantun_selector_snapshot_allows()` returns `false` before any match, drop, or flow allocation)
 - selector ownership applies only to **non-loopback** traffic
 - inbound selector ownership applies only after confirming the destination address is locally delivered to the current host/netns; forwarded traffic is never translator-owned
 - outbound UDP routed to loopback stays UDP
@@ -260,7 +261,7 @@ Peer-only caveat:
 `managed_local_ports` and `managed_remote_peers` are writable (`0644`) module parameters backed by an RCU-published `struct phantun_selector_snapshot` (`phantun_cfg.selectors`):
 
 - **Lock-free data plane**: `phantun_selectors_allow()` takes a single `rcu_read_lock()` and evaluates both local-port and remote-peer rules against one snapshot so updates never tear across dimensions.
-- **Serialized validation and publication**: runtime writes serialize under `phantun_config_mutex`, parse comma-separated entries with the same rules as module load (blank or whitespace-only input clears that dimension, empty comma items such as `"2222,"` are rejected with `-EINVAL`, and the combined snapshot must keep at least one selector entry), then publish via `rcu_assign_pointer()` + `synchronize_rcu()`.
+- **Serialized validation and publication**: runtime writes serialize under `phantun_config_mutex`, parse comma-separated entries with the same rules as module load (blank or whitespace-only input clears that dimension, empty comma items such as `"2222,"` are rejected with `-EINVAL`, and clearing both dimensions publishes an idle 0-selector pass-through snapshot), then publish via `rcu_assign_pointer()` + `synchronize_rcu()`.
 - **Synchronous mismatched-flow teardown**: after `synchronize_rcu()`, `phantun_netns_invalidate_mismatched_selectors()` walks all active managed namespaces under `phantun_netns_lock` (lock order: `phantun_config_mutex` -> `phantun_netns_lock` -> `bucket->lock` -> `flow->lock` -> `half_open_lock`). Flows that still match the new snapshot are completely untouched; mismatched non-`DEAD` flows are unhashed without populating `retired_head` and finalized synchronously (sending TCP `RST`, stopping retransmit timers, and releasing table references) before the sysfs write returns.
 - **Observability and lifecycle**: `/sys/module/phantun/stats/config_generation` starts at `0` on load and increments by `1` after each successful hot-reload. `phantun_exit()` disables runtime updates under `phantun_config_mutex` (subsequent writes return `-ENODEV`) before tearing down namespaces and freeing the snapshot.
 - `reserved_local_ports` remains load-time static (`0444`) and is not dynamically re-bound on hot-reload.
@@ -857,7 +858,7 @@ Design constraints:
 
 - up to 64 `managed_local_ports`
 - up to 64 `managed_remote_peers`
-- at least one selector list must be non-empty
+- both selector lists may be empty (0-selector idle pass-through)
 - `ip_families` is one of `both`, `ipv4`, `ipv6`; default `both`
 - `managed_netns` is one of `init`, `all`; default `init`
 - `reopen_guard_bytes < 2^30`

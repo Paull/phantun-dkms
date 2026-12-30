@@ -686,6 +686,44 @@ def tcp_bind_listen(config):
         _emit({"ok": False, "errno": exc.errno, "error": str(exc)})
 
 
+def tcp_echo_server(config):
+    ready_file = config.get("ready_file")
+    timeout = config.get("timeout_sec", TIMEOUT_SEC)
+    with _tcp_listener(config["bind_addr"], config["bind_port"]) as srv:
+        srv.settimeout(timeout)
+        if ready_file:
+            Path(ready_file).write_text("ready\n")
+        try:
+            conn, addr = srv.accept()
+            with conn:
+                conn.settimeout(timeout)
+                data = conn.recv(2048)
+                conn.sendall(data)
+                _emit({"received": data.decode(), "peer": [addr[0], addr[1]]})
+        finally:
+            if ready_file:
+                Path(ready_file).unlink(missing_ok=True)
+
+
+def tcp_echo_client(config):
+    ready_file = config.get("ready_file")
+    timeout = config.get("timeout_sec", TIMEOUT_SEC)
+    if ready_file:
+        _wait_for_file(ready_file, timeout)
+    target = (config["target_addr"], config["target_port"])
+    family = socket.AF_INET6 if ":" in config["target_addr"] else socket.AF_INET
+    payload = config.get("payload", "tcp-ok").encode()
+    with socket.socket(family, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)
+        if "bind_addr" in config:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((config["bind_addr"], config.get("bind_port", 0)))
+        sock.connect(target)
+        sock.sendall(payload)
+        reply = sock.recv(2048)
+        _emit({"reply": reply.decode()})
+
+
 def tcp_timewait_server(config):
     ready_file = config.get("ready_file")
     accepted = 0
@@ -1534,6 +1572,8 @@ SCENARIOS = {
     "simultaneous_exchange": simultaneous_exchange,
     "hold_tcp_listener": hold_tcp_listener,
     "tcp_bind_listen": tcp_bind_listen,
+    "tcp_echo_server": tcp_echo_server,
+    "tcp_echo_client": tcp_echo_client,
     "tcp_timewait_server": tcp_timewait_server,
     "tcp_timewait_client": tcp_timewait_client,
     "send_tcp_packet": send_tcp_packet,
