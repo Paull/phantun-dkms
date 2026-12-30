@@ -218,6 +218,7 @@ TCP stack. Use separate network namespaces rather than overlapping VRF tuples.
 
 | Mode | What you set | Tradeoff |
 |---|---|---|
+| **Idle (both empty)** | Neither | Pass-through mode: matches nothing, allocates no flows, and drops no raw inbound UDP. Useful for bare preloading and runtime clear-to-idle. |
 | **Local-only** | `managed_local_ports` | Easiest and closest to Phantun's **server-side selector model**: own traffic by local service port. |
 | **Peer-only** | `managed_remote_peers` | Closest to Phantun's **client-side selector model**: own traffic by chosen remote peer. Inbound TCP ownership becomes broad for that remote `IPv4:port` or `[IPv6]:port`, so use only when that peer is dedicated to this translator. |
 | **Intersection** | Both | Most explicit and usually safest. |
@@ -268,7 +269,7 @@ Validation rules:
 - `managed_local_ports`: `1..65535`
 - `managed_netns`: `init` or `all`
 - `managed_remote_peers`: valid `IPv4:port` or bracketed `[IPv6]:port`
-- at least one selector list required
+- leaving both selector lists empty starts in idle pass-through mode (no traffic is intercepted, dropped, or tracked)
 
 #### Runtime selector hot-reload
 
@@ -279,8 +280,8 @@ echo '198.51.100.20:51820,203.0.113.30:51820' | sudo tee /sys/module/phantun/par
 echo '51820,51821' | sudo tee /sys/module/phantun/parameters/managed_local_ports
 ```
 
-- Writing an empty or whitespace-only string clears that selector dimension as long as the other dimension remains non-empty.
-- Invalid writes (syntax error, out-of-range port, more than 64 entries, family disabled by `ip_families`, empty comma tokens, or clearing the last non-empty selector) fail atomically with `-EINVAL` and leave the active configuration, `config_generation`, and live flows unchanged.
+- Writing an empty or whitespace-only string clears that selector dimension; clearing both dimensions transitions to idle pass-through mode and is idempotent when already empty.
+- Invalid writes (syntax error, out-of-range port, more than 64 entries, family disabled by `ip_families`, or empty comma tokens) fail atomically with `-EINVAL` and leave the active configuration, `config_generation`, and live flows unchanged.
 - Existing flows that still match the new selectors continue without interruption; mismatched flows across all managed namespaces are torn down synchronously with TCP `RST` before the sysfs write returns.
 - `reserved_local_ports` stays load-time read-only (`0444`) and is not modified by runtime selector updates.
 

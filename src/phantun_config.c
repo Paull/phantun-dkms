@@ -178,7 +178,10 @@ bool phantun_selector_snapshot_allows(const struct phantun_selector_snapshot *sn
                                       __be16 remote_port) {
     unsigned int i;
 
-    if (!snap)
+    /* An empty selector snapshot means idle pass-through; do not fall through
+     * to the match-all return below.
+     */
+    if (!snap || (!snap->local_ports_count && !snap->remote_peers_count))
         return false;
 
     if (snap->local_ports_count) {
@@ -388,12 +391,6 @@ static int phantun_apply_selector_update_locked(const char *val, bool update_loc
             kfree(new_snap);
             return ret;
         }
-    }
-
-    if (!new_snap->local_ports_count && !new_snap->remote_peers_count) {
-        pht_pr_err("at least one selector entry is required\n");
-        kfree(new_snap);
-        return -EINVAL;
     }
 
     /* Publish before waiting for hooks so every data-plane reader observes the
@@ -754,11 +751,6 @@ static int phantun_parse_config(struct phantun_config *cfg,
                                                  snap->remote_peers, &snap->remote_peers_count);
     if (ret)
         return ret;
-
-    if (!snap->local_ports_count && !snap->remote_peers_count) {
-        pht_pr_err("at least one selector entry is required\n");
-        return -EINVAL;
-    }
 
     ret = phantun_snapshot_reserved_local_ports(cfg, snap);
     if (ret)

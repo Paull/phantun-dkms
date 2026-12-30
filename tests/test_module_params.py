@@ -202,13 +202,29 @@ def test_keepalive_silence_timeout_signed_range(phantun_module, vm, misses, acce
         vm.run(["rm", "-f", "/etc/modprobe.d/phantun.conf"])
 
 
-def test_module_rejects_missing_selectors(phantun_module, vm):
+def test_module_loads_with_empty_selectors(phantun_module, dmesg, vm):
     phantun_module.unload()
     vm.run(["rm", "-f", "/etc/modprobe.d/phantun.conf"])
+    dmesg.clear()
     try:
         res = vm.run(["modprobe", "phantun"], check=False)
-        assert_modprobe_rejected(res, "missing selectors")
+        assert res.returncode == 0, (res.stdout, res.stderr)
+
+        lsmod = vm.run(["lsmod"])
+        if "phantun" not in lsmod.stdout:
+            pytest.fail("phantun module is not loaded after bare modprobe")
+
+        if not dmesg.wait_for("loading with 0 managed local port(s) and 0 managed remote peers(s):", timeout=5):
+            pytest.fail("Module did not log 0-selector idle load message")
+
+        local_ports = vm.run(["cat", "/sys/module/phantun/parameters/managed_local_ports"]).stdout
+        remote_peers = vm.run(["cat", "/sys/module/phantun/parameters/managed_remote_peers"]).stdout
+        config_gen = int(vm.run(["cat", "/sys/module/phantun/stats/config_generation"]).stdout.strip())
+        assert local_ports == "\n"
+        assert remote_peers == "\n"
+        assert config_gen == 0
     finally:
+        phantun_module.unload()
         vm.run(["rm", "-f", "/etc/modprobe.d/phantun.conf"])
 
 

@@ -25,6 +25,7 @@ from helpers import (
     run_guest_scenario,
     run_netns_scenario,
     run_ping_pong,
+    spawn_netns_scenario,
     wait_for_flows_current,
 )
 
@@ -441,14 +442,260 @@ def test_hot_reload_rejects_invalid_inputs_atomically(phantun_module, vm):
         assert stats_mid["config_generation"] == 0
         assert stats_mid["flows_current"] == 2
         assert stats_mid["rst_sent"] == stats_before["rst_sent"]
+    finally:
+        cleanup_netns_topology(vm)
 
-        # Clear one dimension, then verify clearing the last non-empty dimension is rejected.
+
+def _run_tcp_echo(vm, server_addr, client_addr, server_port, payload="tcp-passthrough-ok", client_port=0):
+    ready_file = f"/tmp/phantun-tcp-ready-{server_port}"
+    server_proc = spawn_netns_scenario(
+        vm,
+        NS_B,
+        "tcp_echo_server",
+        {
+            "bind_addr": server_addr,
+            "bind_port": server_port,
+            "ready_file": ready_file,
+            "timeout_sec": 5,
+        },
+    )
+    try:
+        client_cfg = {
+            "target_addr": server_addr,
+            "target_port": server_port,
+            "payload": payload,
+            "ready_file": ready_file,
+            "timeout_sec": 5,
+        }
+        if client_port:
+            client_cfg["bind_addr"] = client_addr
+            client_cfg["bind_port"] = client_port
+        client_res = run_netns_scenario(vm, NS_A, "tcp_echo_client", client_cfg)
+        server_res = server_proc.communicate(timeout=10)
+    except Exception:
+        server_proc.terminate()
+        raise
+    finally:
+        vm.run(["rm", "-f", ready_file], check=False)
+
+    assert_completed(client_res, "tcp_echo_client")
+    assert parse_guest_json(client_res.stdout, "tcp_echo_client")["reply"] == payload
+    assert_completed(server_res, "tcp_echo_server")
+    assert parse_guest_json(server_res.stdout, "tcp_echo_server")["received"] == payload
+
+
+def test_hot_reload_zero_selector_passthrough_inject_and_clear_peer_only(phantun_module, vm):
+    src_port = PORTS_A[0]
+    dst_port = PORTS_B[0]
+    peers_val = f"{NS_ADDR_A}:{src_port},{NS_ADDR_B}:{dst_port}"
+
+    phantun_module.load(managed_netns="all")
+    ensure_netns_topology(vm)
+    require_nft_or_skip(vm)
+
+    try:
+        assert _read_param(vm, "managed_local_ports") == "\n"
+        assert _read_param(vm, "managed_remote_peers") == "\n"
+        stats_init = read_module_stats(vm)
+        assert stats_init["config_generation"] == 0
+
+        # Idle 0-selector state passes both UDP and TCP straight through.
+        out_probe = make_netns_output_probe(
+            vm,
+            NS_A,
+            [(NS_ADDR_A, src_port, NS_ADDR_B, dst_port)],
+            udp_action="accept",
+        )
+        try:
+            run_ping_pong(vm, NS_ADDR_A, NS_ADDR_B, src_port, dst_port)
+            assert out_probe.packets(vm, probe_comment("udp", NS_ADDR_A, src_port, NS_ADDR_B, dst_port)) > 0
+            assert out_probe.packets(vm, probe_comment("tcp", NS_ADDR_A, src_port, NS_ADDR_B, dst_port)) == 0
+        finally:
+            out_probe.cleanup(vm)
+
+        stats_idle = read_module_stats(vm)
+        assert stats_idle["udp_raw_inbound_dropped"] == 0
+        assert stats_idle["flows_created"] == 0
+
+        _run_tcp_echo(vm, NS_ADDR_B, NS_ADDR_A, dst_port, client_port=src_port)
+
+        # Hot-inject remote peers (peer-only mode) and verify fake-TCP translation activates.
+        _assert_write_ok(vm, "managed_remote_peers", peers_val + "\n")
+        assert _read_param(vm, "managed_remote_peers") == peers_val + "\n"
+        assert read_module_stat(vm, "config_generation") == 1
+
+        rst_probe_a = make_netns_output_flag_probe(
+            vm,
+            NS_A,
+            [
+                {
+                    "src_addr": NS_ADDR_A,
+                    "dst_addr": NS_ADDR_B,
+                    "src_port": src_port,
+                    "dst_port": dst_port,
+                    "flags_expr": "rst",
+                    "comment": "zero_sel_peer_rst_a",
+                }
+            ],
+        )
+        rst_probe_b = make_netns_output_flag_probe(
+            vm,
+            NS_B,
+            [
+                {
+                    "src_addr": NS_ADDR_B,
+                    "dst_addr": NS_ADDR_A,
+                    "src_port": dst_port,
+                    "dst_port": src_port,
+                    "flags_expr": "rst",
+                    "comment": "zero_sel_peer_rst_b",
+                }
+            ],
+        )
+        try:
+            active_probe = make_netns_output_probe(vm, NS_A, [(NS_ADDR_A, src_port, NS_ADDR_B, dst_port)])
+            try:
+                run_ping_pong(vm, NS_ADDR_A, NS_ADDR_B, src_port, dst_port)
+                assert active_probe.packets(vm, probe_comment("udp", NS_ADDR_A, src_port, NS_ADDR_B, dst_port)) == 0
+                assert active_probe.packets(vm, probe_comment("tcp", NS_ADDR_A, src_port, NS_ADDR_B, dst_port)) > 0
+            finally:
+                active_probe.cleanup(vm)
+
+            wait_for_flows_current(vm, 2, timeout=10, reason="establish peer-only flows before clear")
+            stats_before = read_module_stats(vm)
+
+            # Clear back to 0-selector idle state: synchronous RST teardown on both sides.
+            _assert_write_ok(vm, "managed_remote_peers", "\n")
+            stats_after = read_module_stats(vm)
+            assert _read_param(vm, "managed_remote_peers") == "\n"
+            assert stats_after["flows_current"] == 0
+            assert stats_after["rst_sent"] >= stats_before["rst_sent"] + 2
+            assert stats_after["config_generation"] == 2
+            assert rst_probe_a.packets(vm, "zero_sel_peer_rst_a") >= 1
+            assert rst_probe_b.packets(vm, "zero_sel_peer_rst_b") >= 1
+        finally:
+            rst_probe_a.cleanup(vm)
+            rst_probe_b.cleanup(vm)
+
+        # Repeated empty/whitespace clears in 0-selector state are idempotent.
         _assert_write_ok(vm, "managed_remote_peers", "\n")
+        assert read_module_stat(vm, "config_generation") == 3
+        _assert_write_ok(vm, "managed_local_ports", "   \n")
+        assert read_module_stat(vm, "config_generation") == 4
+
+        # Same-tuple UDP and normal TCP pass straight through again.
+        post_probe = make_netns_output_probe(
+            vm,
+            NS_A,
+            [(NS_ADDR_A, src_port, NS_ADDR_B, dst_port)],
+            udp_action="accept",
+        )
+        try:
+            run_ping_pong(vm, NS_ADDR_A, NS_ADDR_B, src_port, dst_port)
+            assert post_probe.packets(vm, probe_comment("udp", NS_ADDR_A, src_port, NS_ADDR_B, dst_port)) > 0
+            assert post_probe.packets(vm, probe_comment("tcp", NS_ADDR_A, src_port, NS_ADDR_B, dst_port)) == 0
+        finally:
+            post_probe.cleanup(vm)
+
+        _run_tcp_echo(vm, NS_ADDR_B, NS_ADDR_A, dst_port, payload="tcp-post-clear-ok", client_port=src_port)
+    finally:
+        cleanup_netns_topology(vm)
+
+
+def test_hot_reload_zero_selector_local_only_and_intersection_clear(phantun_module, vm):
+    src_port = PORTS_A[0]
+    dst_port = PORTS_B[0]
+    ports_val = f"{src_port},{dst_port}"
+    peers_val = f"{NS_ADDR_A}:{src_port},{NS_ADDR_B}:{dst_port}"
+
+    phantun_module.load(managed_netns="all")
+    ensure_netns_topology(vm)
+    require_nft_or_skip(vm)
+
+    try:
+        # Local-only inject -> flow -> clear to 0-selector.
+        _assert_write_ok(vm, "managed_local_ports", ports_val + "\n")
         assert read_module_stat(vm, "config_generation") == 1
-        _assert_write_einval(vm, "managed_local_ports", "\n")
-        _assert_write_einval(vm, "managed_local_ports", "   \n")
-        assert _read_param(vm, "managed_local_ports") == initial_ports + "\n"
-        assert read_module_stat(vm, "config_generation") == 1
+
+        rst_probe_a = make_netns_output_flag_probe(
+            vm,
+            NS_A,
+            [
+                {
+                    "src_addr": NS_ADDR_A,
+                    "dst_addr": NS_ADDR_B,
+                    "src_port": src_port,
+                    "dst_port": dst_port,
+                    "flags_expr": "rst",
+                    "comment": "zero_sel_local_rst_a",
+                }
+            ],
+        )
+        rst_probe_b = make_netns_output_flag_probe(
+            vm,
+            NS_B,
+            [
+                {
+                    "src_addr": NS_ADDR_B,
+                    "dst_addr": NS_ADDR_A,
+                    "src_port": dst_port,
+                    "dst_port": src_port,
+                    "flags_expr": "rst",
+                    "comment": "zero_sel_local_rst_b",
+                }
+            ],
+        )
+        try:
+            run_ping_pong(vm, NS_ADDR_A, NS_ADDR_B, src_port, dst_port)
+            wait_for_flows_current(vm, 2, timeout=10, reason="establish local-only flows before clear")
+            stats_before = read_module_stats(vm)
+
+            _assert_write_ok(vm, "managed_local_ports", "\n")
+            stats_after = read_module_stats(vm)
+            assert _read_param(vm, "managed_local_ports") == "\n"
+            assert stats_after["flows_current"] == 0
+            assert stats_after["rst_sent"] >= stats_before["rst_sent"] + 2
+            assert stats_after["config_generation"] == 2
+            assert rst_probe_a.packets(vm, "zero_sel_local_rst_a") >= 1
+            assert rst_probe_b.packets(vm, "zero_sel_local_rst_b") >= 1
+        finally:
+            rst_probe_a.cleanup(vm)
+            rst_probe_b.cleanup(vm)
+
+        post_probe = make_netns_output_probe(
+            vm,
+            NS_A,
+            [(NS_ADDR_A, src_port, NS_ADDR_B, dst_port)],
+            udp_action="accept",
+        )
+        try:
+            run_ping_pong(vm, NS_ADDR_A, NS_ADDR_B, src_port, dst_port)
+            assert post_probe.packets(vm, probe_comment("udp", NS_ADDR_A, src_port, NS_ADDR_B, dst_port)) > 0
+            assert post_probe.packets(vm, probe_comment("tcp", NS_ADDR_A, src_port, NS_ADDR_B, dst_port)) == 0
+        finally:
+            post_probe.cleanup(vm)
+
+        # Intersection mode -> clear remote peers -> clear local ports -> idempotent clear.
+        _assert_write_ok(vm, "managed_local_ports", ports_val)
+        _assert_write_ok(vm, "managed_remote_peers", peers_val)
+        assert read_module_stat(vm, "config_generation") == 4
+
+        run_ping_pong(vm, NS_ADDR_A, NS_ADDR_B, src_port, dst_port)
+        wait_for_flows_current(vm, 2, timeout=10, reason="establish intersection flows before clear")
+
+        _assert_write_ok(vm, "managed_remote_peers", "\n")
+        assert _read_param(vm, "managed_remote_peers") == "\n"
+        assert _read_param(vm, "managed_local_ports") == ports_val + "\n"
+        assert read_module_stat(vm, "config_generation") == 5
+        assert read_module_stat(vm, "flows_current") == 2
+
+        _assert_write_ok(vm, "managed_local_ports", "\n")
+        assert _read_param(vm, "managed_local_ports") == "\n"
+        assert read_module_stat(vm, "config_generation") == 6
+        assert read_module_stat(vm, "flows_current") == 0
+
+        _assert_write_ok(vm, "managed_remote_peers", "\n")
+        assert read_module_stat(vm, "config_generation") == 7
     finally:
         cleanup_netns_topology(vm)
 
