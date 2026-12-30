@@ -218,6 +218,7 @@ TCP stack. Use separate network namespaces rather than overlapping VRF tuples.
 
 | Mode | What you set | Tradeoff |
 |---|---|---|
+| **Idle (both empty)** | Neither | Pass-through mode: matches nothing, allocates no flows, and drops no raw inbound UDP. Useful for bare preloading and runtime clear-to-idle. |
 | **Local-only** | `managed_local_ports` | Easiest and closest to Phantun's **server-side selector model**: own traffic by local service port. |
 | **Peer-only** | `managed_remote_peers` | Closest to Phantun's **client-side selector model**: own traffic by chosen remote peer. Inbound TCP ownership becomes broad for that remote `IPv4:port` or `[IPv6]:port`, so use only when that peer is dedicated to this translator. |
 | **Intersection** | Both | Most explicit and usually safest. |

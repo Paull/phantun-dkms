@@ -25,6 +25,7 @@ from helpers import (
     run_guest_scenario,
     run_netns_scenario,
     run_ping_pong,
+    spawn_netns_scenario,
     wait_for_flows_current,
 )
 
@@ -447,7 +448,7 @@ def test_hot_reload_rejects_invalid_inputs_atomically(phantun_module, vm):
 
 def _run_tcp_echo(vm, server_addr, client_addr, server_port, payload="tcp-passthrough-ok", client_port=0):
     ready_file = f"/tmp/phantun-tcp-ready-{server_port}"
-    server_proc = run_netns_scenario(
+    server_proc = spawn_netns_scenario(
         vm,
         NS_B,
         "tcp_echo_server",
@@ -457,7 +458,6 @@ def _run_tcp_echo(vm, server_addr, client_addr, server_port, payload="tcp-passth
             "ready_file": ready_file,
             "timeout_sec": 5,
         },
-        background=True,
     )
     try:
         client_cfg = {
@@ -471,16 +471,17 @@ def _run_tcp_echo(vm, server_addr, client_addr, server_port, payload="tcp-passth
             client_cfg["bind_addr"] = client_addr
             client_cfg["bind_port"] = client_port
         client_res = run_netns_scenario(vm, NS_A, "tcp_echo_client", client_cfg)
-        assert_completed(client_res, "tcp_echo_client")
-        assert parse_guest_json(client_res.stdout, "tcp_echo_client")["reply"] == payload
-        server_res = server_proc.wait(timeout=10)
-        assert_completed(server_res, "tcp_echo_server")
-        assert parse_guest_json(server_res.stdout, "tcp_echo_server")["received"] == payload
+        server_res = server_proc.communicate(timeout=10)
+    except Exception:
+        server_proc.terminate()
+        raise
     finally:
-        if server_proc.poll() is None:
-            server_proc.kill()
-            server_proc.wait(timeout=5)
         vm.run(["rm", "-f", ready_file], check=False)
+
+    assert_completed(client_res, "tcp_echo_client")
+    assert parse_guest_json(client_res.stdout, "tcp_echo_client")["reply"] == payload
+    assert_completed(server_res, "tcp_echo_server")
+    assert parse_guest_json(server_res.stdout, "tcp_echo_server")["received"] == payload
 
 
 def test_hot_reload_zero_selector_passthrough_inject_and_clear_peer_only(phantun_module, vm):
@@ -524,10 +525,32 @@ def test_hot_reload_zero_selector_passthrough_inject_and_clear_peer_only(phantun
         assert read_module_stat(vm, "config_generation") == 1
 
         rst_probe_a = make_netns_output_flag_probe(
-            vm, NS_A, NS_ADDR_A, src_port, NS_ADDR_B, dst_port, "rst", "zero_sel_peer_rst_a"
+            vm,
+            NS_A,
+            [
+                {
+                    "src_addr": NS_ADDR_A,
+                    "dst_addr": NS_ADDR_B,
+                    "src_port": src_port,
+                    "dst_port": dst_port,
+                    "flags_expr": "rst",
+                    "comment": "zero_sel_peer_rst_a",
+                }
+            ],
         )
         rst_probe_b = make_netns_output_flag_probe(
-            vm, NS_B, NS_ADDR_B, dst_port, NS_ADDR_A, src_port, "rst", "zero_sel_peer_rst_b"
+            vm,
+            NS_B,
+            [
+                {
+                    "src_addr": NS_ADDR_B,
+                    "dst_addr": NS_ADDR_A,
+                    "src_port": dst_port,
+                    "dst_port": src_port,
+                    "flags_expr": "rst",
+                    "comment": "zero_sel_peer_rst_b",
+                }
+            ],
         )
         try:
             active_probe = make_netns_output_probe(vm, NS_A, [(NS_ADDR_A, src_port, NS_ADDR_B, dst_port)])
@@ -595,10 +618,32 @@ def test_hot_reload_zero_selector_local_only_and_intersection_clear(phantun_modu
         assert read_module_stat(vm, "config_generation") == 1
 
         rst_probe_a = make_netns_output_flag_probe(
-            vm, NS_A, NS_ADDR_A, src_port, NS_ADDR_B, dst_port, "rst", "zero_sel_local_rst_a"
+            vm,
+            NS_A,
+            [
+                {
+                    "src_addr": NS_ADDR_A,
+                    "dst_addr": NS_ADDR_B,
+                    "src_port": src_port,
+                    "dst_port": dst_port,
+                    "flags_expr": "rst",
+                    "comment": "zero_sel_local_rst_a",
+                }
+            ],
         )
         rst_probe_b = make_netns_output_flag_probe(
-            vm, NS_B, NS_ADDR_B, dst_port, NS_ADDR_A, src_port, "rst", "zero_sel_local_rst_b"
+            vm,
+            NS_B,
+            [
+                {
+                    "src_addr": NS_ADDR_B,
+                    "dst_addr": NS_ADDR_A,
+                    "src_port": dst_port,
+                    "dst_port": src_port,
+                    "flags_expr": "rst",
+                    "comment": "zero_sel_local_rst_b",
+                }
+            ],
         )
         try:
             run_ping_pong(vm, NS_ADDR_A, NS_ADDR_B, src_port, dst_port)
